@@ -455,10 +455,17 @@ BarWidget {
     bindTimer.restart()
   }
 
-  // root.bar may already be torn down here, so revert a peek directly
+  // root.bar may already be torn down here, so revert a peek and disable the
+  // runtime Hyprland bind directly.
   Component.onDestruction: {
+    bindTimer.stop()
+    root.bindPending = false
     if (root.isPeeking && root.originalWorkspaceId !== -1) {
       Quickshell.execDetached(["hyprctl", "dispatch", root.focusWorkspaceCommand(root.originalWorkspaceId)])
+    }
+    if (root.registeredBind) {
+      root.registeredBind = false
+      root.unregisterBindsDetached()
     }
   }
 
@@ -658,6 +665,8 @@ BarWidget {
   property string bindError: ""
   property bool bindBusy: false
   property bool bindPending: false
+  property bool registeredBind: false
+  property string bindCombo: ""
   property string bindLuaText: ""
   property int bindExit: 0
 
@@ -679,7 +688,10 @@ BarWidget {
   readonly property string shortcutError: root.overviewShortcut !== "" && !root.shortcutValid
     ? "Overview shortcut has invalid characters" : ""
 
-  onBindLeaderChanged: bindTimer.restart()
+  onBindLeaderChanged: {
+    if (!root.bindLeader && root.QsWindow.window !== null) root.registeredBind = false
+    bindTimer.restart()
+  }
   onOverviewShortcutChanged: bindTimer.restart()
 
   Timer {
@@ -710,9 +722,19 @@ BarWidget {
       console.warn("Hoverview: refusing overview shortcut " + JSON.stringify(combo))
       return
     }
+    root.bindCombo = combo
     root.bindLuaText = root.bindLua(combo)
     root.bindBusy = true
     bindCheck.running = true
+  }
+
+  function unregisterBindsDetached() {
+    var lua = root.bindLua("")
+    Quickshell.execDetached([
+      "sh", "-c",
+      'errs=$(hyprctl configerrors 2>/dev/null) && [ -z "$errs" ] && hyprctl eval "$1"',
+      "hoverview-unbind", lua
+    ])
   }
 
   function bindFinished(error) {
@@ -754,6 +776,7 @@ BarWidget {
     onExited: function(exitCode) { bindEval.exitCode = exitCode }
     onRunningChanged: {
       if (!running) Qt.callLater(function() {
+        if (bindEval.exitCode === 0) root.registeredBind = root.bindCombo !== ""
         root.bindFinished(bindEval.exitCode === 0 ? "" : "Could not register the overview shortcut")
       })
     }
