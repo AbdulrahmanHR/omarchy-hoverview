@@ -458,13 +458,18 @@ BarWidget {
   // root.bar may already be torn down here, so revert a peek and disable the
   // runtime Hyprland bind directly.
   Component.onDestruction: {
+    root.destroying = true
     bindTimer.stop()
     root.bindPending = false
+    if (bindCheck.running) bindCheck.running = false
+    var needsUnregister = root.registeredBind || root.bindInFlight || bindEval.running
+    if (bindEval.running) bindEval.running = false
     if (root.isPeeking && root.originalWorkspaceId !== -1) {
       Quickshell.execDetached(["hyprctl", "dispatch", root.focusWorkspaceCommand(root.originalWorkspaceId)])
     }
-    if (root.registeredBind) {
+    if (needsUnregister) {
       root.registeredBind = false
+      root.bindInFlight = false
       root.unregisterBindsDetached()
     }
   }
@@ -662,10 +667,13 @@ BarWidget {
   // the Lua global __hoverview_binds, keyed by combo; stale combos are switched
   // off with set_enabled(false), never hl.unbind'ed, so user binds are safe.
   readonly property string overviewEvent: "hoverview overview"
+  readonly property string bindInstanceId: "hw_" + Date.now() + "_" + Math.floor(Math.random() * 1000000000)
   property string bindError: ""
   property bool bindBusy: false
   property bool bindPending: false
+  property bool bindInFlight: false
   property bool registeredBind: false
+  property bool destroying: false
   property string bindCombo: ""
   property string bindLuaText: ""
   property int bindExit: 0
@@ -689,7 +697,10 @@ BarWidget {
     ? "Overview shortcut has invalid characters" : ""
 
   onBindLeaderChanged: {
-    if (!root.bindLeader && root.QsWindow.window !== null) root.registeredBind = false
+    if (!root.bindLeader && root.monitor !== null && root.QsWindow.window !== null) {
+      root.registeredBind = false
+      root.bindInFlight = false
+    }
     bindTimer.restart()
   }
   onOverviewShortcutChanged: bindTimer.restart()
@@ -701,7 +712,12 @@ BarWidget {
   }
 
   function bindLua(combo) {
-    var lines = ["__hoverview_binds = __hoverview_binds or {}", "local want = {}"]
+    var lines = [
+      "__hoverview_binds = __hoverview_binds or {}",
+      "__hoverview_dead = __hoverview_dead or {}",
+      'if __hoverview_dead["' + root.bindInstanceId + '"] then return end',
+      "local want = {}"
+    ]
     if (combo !== "") lines.push('want["' + combo + '"] = true')
     lines.push("for id, b in pairs(__hoverview_binds) do if not want[id] then b:set_enabled(false) end end")
     if (combo !== "") {
@@ -712,7 +728,7 @@ BarWidget {
   }
 
   function registerBinds() {
-    if (!root.bindLeader) return
+    if (root.destroying || !root.bindLeader) return
     if (root.bindBusy) {
       root.bindPending = true
       return
@@ -729,7 +745,15 @@ BarWidget {
   }
 
   function unregisterBindsDetached() {
-    var lua = root.bindLua("")
+    var lua = [
+      "__hoverview_binds = __hoverview_binds or {}",
+      "__hoverview_dead = __hoverview_dead or {}",
+      "local n = 0",
+      "for _ in pairs(__hoverview_dead) do n = n + 1 end",
+      "if n > 64 then __hoverview_dead = {} end",
+      '__hoverview_dead["' + root.bindInstanceId + '"] = true',
+      "for _, b in pairs(__hoverview_binds) do b:set_enabled(false) end"
+    ].join("\n")
     Quickshell.execDetached([
       "sh", "-c",
       'errs=$(hyprctl configerrors 2>/dev/null) && [ -z "$errs" ] && hyprctl eval "$1"',
@@ -738,6 +762,11 @@ BarWidget {
   }
 
   function bindFinished(error) {
+    if (root.destroying) {
+      root.bindBusy = false
+      root.bindPending = false
+      return
+    }
     root.bindError = error
     if (error !== "") console.warn("Hoverview: " + error)
     root.bindBusy = false
@@ -760,9 +789,11 @@ BarWidget {
     onRunningChanged: {
       if (running) return
       Qt.callLater(function() {
+        if (root.destroying) return
         if (root.bindExit !== 0) root.bindFinished("hyprctl configerrors failed")
         else if (String(bindCheckOut.text).trim() !== "") root.bindFinished("Hyprland config has errors; overview shortcut not registered")
         else {
+          root.bindInFlight = true
           bindEval.command = ["hyprctl", "eval", root.bindLuaText]
           bindEval.running = true
         }
@@ -776,6 +807,8 @@ BarWidget {
     onExited: function(exitCode) { bindEval.exitCode = exitCode }
     onRunningChanged: {
       if (!running) Qt.callLater(function() {
+        if (root.destroying) return
+        root.bindInFlight = false
         if (bindEval.exitCode === 0) root.registeredBind = root.bindCombo !== ""
         root.bindFinished(bindEval.exitCode === 0 ? "" : "Could not register the overview shortcut")
       })
