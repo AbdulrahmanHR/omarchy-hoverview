@@ -54,10 +54,21 @@ center by default). Plugins run as unsandboxed code inside the Omarchy shell,
 so read the code before you enable it.
 
 The widget replaces Omarchy's workspace numbers. While those are still on
-the bar, right-click any Hoverview number and press **Replace them** at the
-top of the settings panel: Hoverview takes their place and they come off
-the bar. To do it by hand, remove the `omarchy.workspaces` entry from
-`bar.layout` in `~/.config/omarchy/shell.json` (the shell reloads it on save).
+the bar, right-click any Hoverview number: the top of the settings panel
+shows the commands that swap them, with a **Copy** button. Run them in a
+terminal:
+
+```bash
+omarchy plugin enable io.github.abdulrahmanhr.hoverview --before omarchy.workspaces && omarchy plugin disable omarchy.workspaces
+```
+
+Hoverview takes their place and they come off the bar (if you had them on
+the bar more than once, run the `disable` part again). Hoverview does not
+make this change itself: Omarchy saves `shell.json` from the shell's
+in-memory copy, with no way to tie the change to what is on disk, so an edit
+made from a plugin could overwrite a save made elsewhere at the same moment.
+Omarchy's own commands work the same way; running them yourself keeps the
+layout change in your hands.
 
 ### Updating
 
@@ -112,40 +123,55 @@ close it. It works even if the hover preview is turned off, and it never peeks.
 
 ### Settings panel
 
-Right-click any workspace number to open the settings panel. It writes to
-the same `shell.json` entry described below, so changes apply right away
-and show up in the file and the CLI too.
+Right-click any workspace number to open the settings panel. It writes
+Hoverview's own settings file, described below, and every Hoverview bar
+applies the change right away.
 
 If you put the settings button somewhere else, another bar widget can embed
 `SettingsPanel.qml`: load it, set its `bar` and `anchorItem` properties, and
 call `open()`, `close()` or `toggle()` (it also exposes `opened`).
 
-### shell.json and the CLI
+### settings.json
 
-Settings are extra keys on the widget's entry in `bar.layout` of
-`~/.config/omarchy/shell.json`. The shell reloads the file on save and the
-widget applies the change right away. No restart needed.
+Settings live in `~/.config/hoverview/settings.json` (under
+`$XDG_CONFIG_HOME` if set), a file only Hoverview writes. The widget
+watches it, so a change made in an editor applies right away. No restart
+needed. It looks like this:
 
-You can also set them from the command line. Add `--json` for numbers and
-booleans so they're stored as real values, not strings:
+```json
+{
+  "previewWidth": 520,
+  "peekOnHover": false,
+  "overviewShortcut": "SUPER + CTRL + o",
+  "monitorColors": "{\"DP-2\":\"#89b4fa\"}"
+}
+```
+
+Each save from the settings panel merges the changed keys into what is on
+disk at that moment and replaces the file in one step (written to a
+temporary file, flushed, then renamed). Two Hoverview bars never save at
+the same time, and a save is dropped with a message ("settings.json changed
+meanwhile, try again") if the file changed while it was being prepared.
+The panel never writes `shell.json`.
+
+### shell.json and the CLI (older setup)
+
+Before 1.2.14, settings were extra keys on the widget's entry in `bar.layout`
+of `~/.config/omarchy/shell.json`. Those keys still work, but a key in
+`settings.json` wins over the same key there. On its first start after the
+update, Hoverview copies the entry's settings into a new `settings.json`
+(reading `shell.json`, never writing it). After that, change settings in
+the panel or in `settings.json`: setting a key with `omarchy bar set` only
+has an effect while `settings.json` doesn't have that key.
+
+The CLI form, for reference. Add `--json` for numbers and booleans so
+they're stored as real values, not strings:
 
 ```bash
 omarchy bar set io.github.abdulrahmanhr.hoverview previewWidth 520 --json
 omarchy bar set io.github.abdulrahmanhr.hoverview peekOnHover false --json
 omarchy bar set io.github.abdulrahmanhr.hoverview overviewShortcut 'SUPER + CTRL + o'
 omarchy bar set io.github.abdulrahmanhr.hoverview monitorColors '{"DP-2":"#89b4fa","HDMI-A-1":"#a6e3a1"}'
-```
-
-The entry in `shell.json` then looks like this:
-
-```json
-{
-  "id": "io.github.abdulrahmanhr.hoverview",
-  "previewWidth": 520,
-  "peekOnHover": false,
-  "overviewShortcut": "SUPER + CTRL + o",
-  "monitorColors": "{\"DP-2\":\"#89b4fa\"}"
-}
 ```
 
 Every setting is optional. Missing keys use the defaults below. Numbers
@@ -183,11 +209,10 @@ There are no other dependencies. The widget reads window data with
 `hyprctl -j clients` when you hover, and reads theme colors from
 `~/.local/state/omarchy/current/theme/colors.toml`. It also reads
 `~/.local/state/omarchy/monitor-workspaces` (monitor to block) and runs
-`omarchy-hyprland-workspace-layout-current` for each shown workspace. The only configuration
-it changes is the bar layout in `shell.json`, always through the shell's own
-commands and only from the settings panel: its own entry with `omarchy bar set`,
-and, when you press **Replace them**, `omarchy plugin enable` and
-`omarchy plugin disable omarchy.workspaces`.
+`omarchy-hyprland-workspace-layout-current` for each shown workspace. The only file
+it writes is its own `~/.config/hoverview/settings.json`, from the settings
+panel (and once, to copy older settings out of `shell.json`). It reads
+`shell.json` through the shell and never changes it.
 
 ## Remove
 
@@ -200,6 +225,8 @@ Then put Omarchy's own workspace numbers back on the bar if you want them:
 ```bash
 omarchy bar put omarchy.workspaces --section center
 ```
+
+Its settings stay in `~/.config/hoverview/`; delete that folder to remove them too.
 
 ## License
 

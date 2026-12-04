@@ -39,12 +39,68 @@ BarWidget {
   // Hyprland events that can change which windows/tabs the preview should show
   readonly property var clientEvents: ["openwindow", "closewindow", "movewindowv2", "activewindowv2", "changefloatingmode", "togglegroup", "moveintogroup", "moveoutofgroup"]
 
-  // User settings from the shell.json layout entry. The shell does not merge
+  // User settings: Hoverview's own settings.json (see SettingsPanel.qml), which
+  // wins key by key over the shell.json layout entry. The shell does not merge
   // manifest defaults, and `omarchy bar set` stores values as strings unless
   // --json is passed, so every value is coerced here with its own default.
   function settingValue(key) {
+    var own = root.ownSettings
+    if (own && own[key] !== undefined) return own[key]
     var s = root.settings
     return s ? s[key] : undefined
+  }
+
+  // settings.json as an object, null while it is missing or unreadable
+  property var ownSettings: null
+
+  function readOwnSettings(text) {
+    try {
+      var parsed = JSON.parse(String(text || ""))
+      root.ownSettings = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
+    } catch (e) {
+      root.ownSettings = null
+    }
+  }
+
+  FileView {
+    id: ownSettingsFile
+    path: settingsPanel.settingsPath
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.readOwnSettings(text())
+    onLoadFailed: root.ownSettings = null
+  }
+
+  // One-time migration, run once per start: creates the settings folder (a
+  // watch on a file in a folder that does not exist yet never fires) and, if
+  // settings.json is missing, seeds it from the shell.json entry the shell
+  // handed this widget. shell.json itself is never written.
+  property bool settingsPrepared: false
+
+  function prepareSettings() {
+    if (root.settingsPrepared || prepareProc.running) return
+    root.settingsPrepared = true
+    prepareProc.command = ["bash", "-c", settingsPanel.settingsScript, "hoverview-settings", settingsPanel.lockPath,
+      settingsPanel.settingsPath, JSON.stringify(settingsPanel.seedFrom(root.settings)), "{}"]
+    prepareProc.running = true
+  }
+
+  // The shell injects `settings` just after the widget is created
+  Timer {
+    id: prepareTimer
+    interval: 500
+    repeat: false
+    onTriggered: root.prepareSettings()
+  }
+
+  onSettingsChanged: if (!root.settingsPrepared) prepareTimer.restart()
+
+  Process {
+    id: prepareProc
+    onRunningChanged: {
+      if (!running) ownSettingsFile.reload()
+    }
   }
 
   function settingBool(key, fallback) {
@@ -450,6 +506,7 @@ BarWidget {
   }
 
   Component.onCompleted: {
+    prepareTimer.restart()
     root.refreshClients()
     root.refreshModes()
     bindTimer.restart()

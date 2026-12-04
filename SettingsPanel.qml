@@ -6,8 +6,8 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
-// Hoverview settings card. It reads the widget's shell.json entry through
-// the shell's IPC and writes through the shell's commands, so any bar widget can
+// Hoverview settings card. It reads its own settings.json and the widget's
+// shell.json entry (through the shell's IPC) and writes only settings.json, so any bar widget can
 // host it: load this file, inject `bar` and `anchorItem`, call open/close/toggle.
 Panel {
   id: root
@@ -17,93 +17,76 @@ Panel {
   property Item anchorItem: null
 
   readonly property string pluginId: "io.github.abdulrahmanhr.hoverview"
-  // Shared by every Hoverview instance so their shell.json writes never overlap
-  readonly property string lockPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hoverview-shell-config.lock"
-  // Every change goes through the running shell: `omarchy bar set` for a
-  // setting, `omarchy plugin enable`/`disable` for "Replace them". The shell
-  // edits its in-memory config and saves it later with its own atomic write,
-  // so it is the only writer of shell.json and applies changes one at a time.
-  // That save runs by path and cannot be tied to a folder Hoverview checked,
-  // so this script, under the shared lock:
-  //  - refuses a path with a symlinked part (only $HOME itself may be one, so
-  //    the path is compared after resolving that part), a folder with any ACL
-  //    (a default ACL would be inherited by the new file) or an ACL'd file;
-  //  - waits until the file on disk equals the shell's config, so nothing is
-  //    sent while a save, or a reload of an outside edit, is still pending;
-  //  - after each change, holds the lock until the file at the checked path,
-  //    in the checked folder, equals the shell's config and contains the
-  //    change, and checks again that no symlink or ACL appeared meanwhile.
-  // Exit codes: 1 the command failed (its stderr says why), 3 nothing to
-  // replace, 4 could not resolve the path, 7 another Hoverview write held the
-  // lock too long, 8 unusable lock file, 11 the path or folder changed while
-  // the shell was saving, 12 symlink or ACL (nothing sent), 13 the save was
-  // not seen within 5 s, 14 the file did not match the shell's config before
-  // the change (nothing sent).
-  // Arguments: lock, shell.json path, plugin id, then "set" key json-value, or "replace".
-  readonly property string writeScript: [
-    'lock=$1; link=$2; id=$3; op=$4',
+  // Shared by every Hoverview instance (one per monitor) so their writes never overlap
+  readonly property string lockPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hoverview-settings.lock"
+  // Hoverview keeps its settings in a file only it writes. Omarchy saves
+  // shell.json from its in-memory copy with no way to tie a change to the
+  // revision on disk, so any edit Hoverview made there could overwrite a save
+  // made elsewhere meanwhile. Here, it reads and changes its own file.
+  // A key in this file wins over the same key in the shell.json entry, which
+  // only fills in keys the file does not have.
+  readonly property string settingsPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config"))
+    + "/hoverview/settings.json"
+  // Read, merge, write and read-back of settings.json in one run under the
+  // lock: the patch is merged into what is on disk at that moment, staged on
+  // a copy that keeps the file's owner, mode, xattrs and ACL, flushed to disk,
+  // and renamed over the file only if its contents are still the revision
+  // that was read (compare and swap) and the path still resolves to the same
+  // file in the same folder. With no file yet, it is created from the seed
+  // (the shell.json entry's settings) plus the patch; an empty patch only
+  // seeds a missing file and an empty seed then creates nothing.
+  // Arguments: lock, settings path, seed object, patch object (JSON).
+  // Exit codes: 4 settings.json is unreadable or not a JSON object, 5 could
+  // not write, 6 the saved file failed the check, 7 another Hoverview write
+  // held the lock too long, 8 unusable lock file, 9 settings.json changed
+  // while the edit was prepared, 10 owner, mode or ACL could not be kept,
+  // 11 the path now points elsewhere (nothing was written for 9 to 11).
+  readonly property string settingsScript: [
+    'lock=$1; link=$2; seed=$3; patch=$4',
     '[ ! -L "$lock" ] || exit 8',
     'exec {fd}>>"$lock" || exit 8',
-    'flock -w 30 "$fd" || exit 7',
+    'flock -w 10 "$fd" || exit 7',
+    'mkdir -p -- "$(dirname -- "$link")" || exit 5',
+    // A symlinked settings.json is followed, so the rename replaces its target
     'f=$(readlink -f -- "$link") || exit 4',
-    'want=$link',
-    'case "$link" in "$HOME"/*) want="$(realpath -- "$HOME")/${link#"$HOME"/}" ;; esac',
-    'dir=$(dirname -- "$f")',
-    'dirid=$(stat -c "%d:%i" -- "$dir") || exit 4',
-    // 0 while shell.json is still the plain, ACL-free file in the folder checked first
-    'same() {',
-    '  [ ! -L "$link" ] && [ "$(readlink -f -- "$link")" = "$want" ] && [ "$f" = "$want" ] || return 1',
-    '  [ "$(stat -c "%d:%i" -- "$dir" 2>/dev/null)" = "$dirid" ] || return 1',
-    '  case "$(ls -ld -- "$dir" 2>/dev/null | cut -d" " -f1)" in ""|*+) return 1 ;; esac',
+    'dirid=$(stat -c "%d:%i" -- "$(dirname -- "$f")") || exit 4',
+    'if [ -e "$f" ]; then',
+    '  [ "$patch" != "{}" ] || exit 0',
+    '  rev=$(sha256sum -- "$f") || exit 4',
+    '  jq -e \'type == "object"\' "$f" >/dev/null 2>&1 || exit 4',
+    'else',
+    '  [ "$patch" != "{}" ] || [ "$seed" != "{}" ] || exit 0',
+    '  rev=absent',
+    'fi',
+    'tmp=$(mktemp "$f.XXXXXX") || exit 5',
+    'trap \'rm -f "$tmp"\' EXIT',
+    'if [ "$rev" = absent ]; then',
+    '  jq -n --argjson s "$seed" --argjson p "$patch" \'$s + $p\' >"$tmp" || exit 5',
+    'else',
+    // Drop whatever the folder's default ACL gave the staged file, copy the
+    // original's metadata, then let jq rewrite the content in place
+    '  command -v setfacl >/dev/null 2>&1 && { setfacl -b -- "$tmp" || exit 10; }',
+    '  cp --preserve=mode,ownership,xattr -- "$f" "$tmp" 2>/dev/null || exit 10',
+    '  jq --argjson p "$patch" \'. + $p\' "$f" >"$tmp" || exit 5',
+    '  [ "$(stat -c "%u:%g:%a" -- "$f")" = "$(stat -c "%u:%g:%a" -- "$tmp")" ] || exit 10',
+    '  perm() { ls -ld -- "$1" 2>/dev/null | cut -d" " -f1; }',
+    '  [ -n "$(perm "$f")" ] && [ "$(perm "$f")" = "$(perm "$tmp")" ] || exit 10',
     '  if command -v getfacl >/dev/null 2>&1; then',
-    '    [ -z "$(getfacl -p -d --omit-header -- "$dir" 2>/dev/null)" ] || return 1',
+    '    [ "$(getfacl -p --omit-header -- "$f" 2>/dev/null)" = "$(getfacl -p --omit-header -- "$tmp" 2>/dev/null)" ] || exit 10',
+    '  else',
+    '    case "$(perm "$f")" in *+) exit 10 ;; esac',
     '  fi',
-    '  [ ! -e "$f" ] || case "$(ls -ld -- "$f" 2>/dev/null | cut -d" " -f1)" in *+) return 1 ;; esac',
-    '}',
-    'same || exit 12',
-    'def=\'def eid: if type == "string" then . elif type == "object" then ((.id // "") | tostring) else "" end;\'',
-    'ms() { local t=${EPOCHREALTIME/[.,]/}; echo $((t / 1000)); }',
-    // Commands never inherit the lock fd, so nothing they leave running can hold the lock
-    'mem() { omarchy-shell shell listShellConfig {fd}>&- 2>/dev/null; }',
-    // The file on disk equals the shell\'s config and matches the jq condition $1
-    'saved() { local p=$1; shift; mem | jq -e --slurpfile d "$f" "$@" "$def . == \\$d[0] and ($p)" >/dev/null 2>&1; }',
-    // Waits up to $3 ms for saved $1, re-checking the destination on every pass; exits $2 on timeout
-    'await() {',
-    '  local p=$1 code=$2 end=$(( $(ms) + $3 )); shift 3',
-    '  while :; do',
-    '    same || exit 11',
-    '    if saved "$p" "$@"; then',
-    // A short settle so the shell has handled its own save before the next change
-    '      sleep 0.2',
-    '      same || exit 11',
-    '      ! saved "$p" "$@" || return 0',
-    '    fi',
-    '    [ "$(ms)" -lt "$end" ] || exit "$code"',
-    '    sleep 0.1',
-    '  done',
-    '}',
-    'await true 14 3000',
-    'case $op in',
-    '  set)',
-    '    omarchy bar set "$id" "$5" "$6" --json {fd}>&- >/dev/null || exit 1',
-    '    await \'any(.bar.layout[]? | arrays | .[] | objects; .id == $id and .[$key] == $v)\' 13 5000 --arg id "$id" --arg key "$5" --argjson v "$6"',
-    '    ;;',
-    '  replace)',
-    '    count=\'[.bar.layout[]? | arrays | .[] | select(eid == "omarchy.workspaces")] | length\'',
-    '    n=$(mem | jq -e "$def $count") || exit 4',
-    '    [ "$n" -gt 0 ] || exit 3',
-    // Hoverview, keeping its settings, moves in front of the first built-in (or is added there)
-    '    omarchy plugin enable "$id" --before omarchy.workspaces {fd}>&- >/dev/null || exit 1',
-    '    await \'any(.bar.layout[]? | arrays | .[]; eid == $id)\' 13 5000 --arg id "$id"',
-    // Each disable takes one built-in off the bar
-    '    while [ "$n" -gt 0 ]; do',
-    '      omarchy plugin disable omarchy.workspaces {fd}>&- >/dev/null || exit 1',
-    '      n=$((n - 1))',
-    '      await "($count) == \\$n" 13 5000 --argjson n "$n"',
-    '    done',
-    '    ;;',
-    '  *) exit 1 ;;',
-    'esac'
+    'fi',
+    'sync -- "$tmp" || exit 5',
+    'if [ "$rev" = absent ]; then',
+    '  [ ! -e "$f" ] && [ ! -L "$f" ] || exit 9',
+    'else',
+    '  [ "$(sha256sum -- "$f" 2>/dev/null)" = "$rev" ] || exit 9',
+    'fi',
+    '[ "$(readlink -f -- "$link")" = "$f" ] && [ "$(stat -c "%d:%i" -- "$(dirname -- "$f")" 2>/dev/null)" = "$dirid" ] || exit 11',
+    'mv -f -- "$tmp" "$f" || exit 5',
+    'sync -- "$(dirname -- "$f")" 2>/dev/null',
+    'jq -e --argjson p "$patch" \'. as $c | all($p | to_entries[]; $c[.key] == .value)\' "$f" >/dev/null || exit 6'
   ].join("\n")
   readonly property string shellConfigPath: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
   readonly property string themeDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
@@ -115,11 +98,11 @@ Panel {
   property bool inBar: true
   // Omarchy's own workspaces widget, which Hoverview replaces, is on the bar
   property bool builtinOnBar: false
-  property bool replacing: false
-  property bool replaceQueued: false
   property bool readQueued: false
-  // Bumped per write; a read that began before a write is stale
-  property int writeGen: 0
+  // The widget's settings in the shell.json entry, as last read (null if not on the bar)
+  property var shellEntry: null
+  // The replace command was just copied
+  property bool copied: false
   property string errorText: ""
   property string themeText: ""
   // Overview shortcut recording: while on, the next key press is captured
@@ -129,7 +112,7 @@ Panel {
   // Set by BarWidget: why the bind could not be registered, if it could not
   property string bindError: ""
 
-  readonly property bool busy: writeProc.running || replaceProc.running || root.replaceQueued || writeDebounce.running || Object.keys(root.pending).length > 0
+  readonly property bool busy: writeProc.running || writeDebounce.running || Object.keys(root.pending).length > 0
 
   readonly property color foreground: bar ? bar.foreground : Color.foreground
   readonly property color urgent: bar ? bar.urgent : Color.urgent
@@ -268,7 +251,8 @@ Panel {
     return false
   }
 
-  // Reads never write. Unsaved edits stay on top of what was read.
+  // Reads never write. The shell.json entry is read through the shell, which
+  // only fills in keys settings.json lacks; unsaved edits stay on top.
   function applyConfig(text) {
     var config = null
     try {
@@ -276,32 +260,55 @@ Panel {
     } catch (e) {
       return
     }
-    if (readProc.writeGen !== root.writeGen) {
-      root.readQueued = true
-      return
-    }
     var entry = root.findEntry(config)
     root.inBar = entry !== null
     root.builtinOnBar = root.hasBuiltinWorkspaces(config)
-    var next = root.normalize(entry)
-    if (writeProc.running && writeProc.key !== "") next[writeProc.key] = writeProc.value
+    root.shellEntry = entry
+    root.recompute()
+  }
+
+  // settings.json as an object, or null when it is missing or unreadable
+  function ownSettings() {
+    try {
+      var parsed = JSON.parse(String(ownSettingsFile.text() || ""))
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
+    } catch (e) {
+      return null
+    }
+  }
+
+  // Known keys of the shell.json entry, used to seed a missing settings.json
+  function seedFrom(entry) {
+    var seed = {}
+    var list = root.specList()
+    for (var i = 0; i < list.length; i++) {
+      var k = list[i].key
+      if (entry && entry[k] !== undefined) seed[k] = entry[k]
+    }
+    return seed
+  }
+
+  function recompute() {
+    var merged = Object.assign({}, root.shellEntry || {}, root.ownSettings() || {})
+    var next = root.normalize(merged)
+    if (writeProc.running) for (var w in writeProc.patch) next[w] = writeProc.patch[w]
     for (var key in root.pending) next[key] = root.pending[key]
     root.values = next
   }
 
   function refresh() {
-    if (readProc.running || writeProc.running || replaceProc.running) {
+    ownSettingsFile.reload()
+    root.recompute()
+    if (readProc.running) {
       root.readQueued = true
       return
     }
     root.readQueued = false
-    readProc.writeGen = root.writeGen
     readProc.running = true
   }
 
   Process {
     id: readProc
-    property int writeGen: 0
     command: ["omarchy-shell", "shell", "listShellConfig"]
     stdout: StdioCollector {
       id: readOut
@@ -313,13 +320,25 @@ Panel {
     }
   }
 
-  // Picks up edits made elsewhere (CLI, editor) while the card is open
+  // Picks up changes made elsewhere (CLI, editor, another monitor's card)
+  FileView {
+    id: ownSettingsFile
+    path: root.settingsPath
+    watchChanges: true
+    printErrors: false
+    blockLoading: true
+    onFileChanged: {
+      reload()
+      root.recompute()
+    }
+  }
+
+  // Only to see whether the built-in workspaces are still on the bar
   FileView {
     id: shellConfigFile
     path: root.opened ? root.shellConfigPath : ""
     watchChanges: true
     printErrors: false
-    atomicWrites: true
     blockLoading: true
     onFileChanged: {
       reload()
@@ -329,71 +348,37 @@ Panel {
 
   // ------------------------------------------------- replacing the built-in
 
-  // Hoverview takes the built-in's place, keeping its own settings, and the
-  // built-in leaves every section. Both steps go through the shell's own
-  // commands (see writeScript), never a direct edit of shell.json, so the
-  // shell stays its only writer. Only ever run from the button, never on its own.
+  // Hoverview does not change the bar layout itself: Omarchy's commands save
+  // shell.json from the shell's in-memory copy with no way to tie the change
+  // to the revision on disk, so a plugin cannot make that edit safe. The card
+  // shows the commands and copies them, to run in a terminal.
+  readonly property string replaceCommand: "omarchy plugin enable " + root.pluginId
+    + " --before omarchy.workspaces && omarchy plugin disable omarchy.workspaces"
 
-  function replaceBuiltin() {
-    if (root.replaceQueued || replaceProc.running) return
-    // Joins the same queue as the settings writes: any pending setting is
-    // saved first, and nothing else touches shell.json while it runs.
-    root.replaceQueued = true
-    root.errorText = ""
-    writeDebounce.stop()
-    root.flush()
+  function copyReplaceCommand() {
+    Quickshell.execDetached(["wl-copy", "--", root.replaceCommand])
+    root.copied = true
+    copiedTimer.restart()
   }
 
-  // Called by flush() once no settings write is running or pending
-  function startReplace() {
-    root.replaceQueued = false
-    root.replacing = true
-    root.writeGen++
-    replaceProc.exitCode = -1
-    replaceProc.command = ["bash", "-c", root.writeScript, "hoverview-write", root.lockPath, root.shellConfigPath,
-      root.pluginId, "replace"]
-    replaceProc.running = true
+  Timer {
+    id: copiedTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.copied = false
   }
 
-  Process {
-    id: replaceProc
-    property int exitCode: -1
-    stderr: StdioCollector {
-      id: replaceErr
-      waitForEnd: true
-    }
-    onExited: function(exitCode) { replaceProc.exitCode = exitCode }
-    onRunningChanged: {
-      if (!running) Qt.callLater(root.replaceFinished)
-    }
-  }
-
-  // Message for a failed writeScript run; "" for nothing to report
-  function saveError(code, stderrText, fallback) {
-    if (code === 3) return ""
-    if (code === 4) return "Could not read shell.json"
+  // Message for a failed settingsScript run
+  function saveError(code, stderrText) {
+    if (code === 4) return "settings.json is not valid JSON; fix or delete " + root.settingsPath
+    if (code === 6) return "Could not confirm the change in settings.json"
     if (code === 7 || code === 8) return "Another save is in progress, try again"
-    if (code === 11) return "shell.json or its folder changed while Omarchy was saving it; check the file"
-    if (code === 12) return "shell.json's folder or path has a symlink or ACL that Omarchy's writer would not respect; edit it manually"
-    if (code === 13) return "Omarchy did not confirm saving the change to shell.json"
-    if (code === 14) return "shell.json does not match Omarchy's settings yet (still saving, or unreadable); nothing changed, try again"
+    if (code === 9) return "settings.json changed meanwhile, try again"
+    if (code === 10) return "Could not keep settings.json's permissions, nothing changed"
+    if (code === 11) return "settings.json now points elsewhere, try again"
     var lines = String(stderrText || "").trim().split("\n")
     var last = lines[lines.length - 1].trim()
-    return last !== "" ? last : fallback
-  }
-
-  // Success is only reported for a run that exited 0, which includes seeing
-  // the change saved at the checked path.
-  function replaceFinished() {
-    root.replacing = false
-    var code = replaceProc.exitCode
-    if (code === 0) {
-      root.builtinOnBar = false
-      root.errorText = ""
-    } else {
-      root.errorText = root.saveError(code, replaceErr.text, "Could not replace the built-in workspaces")
-    }
-    root.flush()
+    return last !== "" ? last : "Could not save settings.json"
   }
 
   // ---------------------------------------------------------------- writing
@@ -415,28 +400,19 @@ Panel {
     }
   }
 
-  // One `omarchy bar set` at a time; the config is read back after the last
+  // One write at a time, carrying every pending key
   function flush() {
-    if (writeProc.running || replaceProc.running) return
+    if (writeProc.running) return
     var keys = Object.keys(root.pending)
-    if (keys.length === 0 && root.replaceQueued) {
-      root.startReplace()
-      return
-    }
     if (keys.length === 0) {
       root.refresh()
       return
     }
-    var key = keys[0]
-    var queued = Object.assign({}, root.pending)
-    var value = queued[key]
-    delete queued[key]
-    root.pending = queued
-    writeProc.key = key
-    writeProc.value = value
-    writeProc.command = ["bash", "-c", root.writeScript, "hoverview-write", root.lockPath, root.shellConfigPath,
-      root.pluginId, "set", key, JSON.stringify(value)]
-    root.writeGen++
+    var patch = root.pending
+    root.pending = ({})
+    writeProc.patch = patch
+    writeProc.command = ["bash", "-c", root.settingsScript, "hoverview-settings", root.lockPath, root.settingsPath,
+      JSON.stringify(root.seedFrom(root.shellEntry)), JSON.stringify(patch)]
     writeProc.exitCode = -1
     writeProc.running = true
   }
@@ -450,8 +426,7 @@ Panel {
 
   Process {
     id: writeProc
-    property string key: ""
-    property var value: null
+    property var patch: ({})
     property int exitCode: 0
     stderr: StdioCollector {
       id: writeErr
@@ -464,8 +439,9 @@ Panel {
   }
 
   function writeFinished() {
-    root.errorText = writeProc.exitCode === 0 ? ""
-      : root.saveError(writeProc.exitCode, writeErr.text, "Could not save " + writeProc.key)
+    root.errorText = writeProc.exitCode === 0 ? "" : root.saveError(writeProc.exitCode, writeErr.text)
+    // Also re-arms the watch if the folder was only just created
+    ownSettingsFile.reload()
     root.flush()
   }
 
@@ -816,7 +792,7 @@ Panel {
     root.clampCursor()
     var key = root.focusSection
     if (key === "reset") root.openConfirm()
-    else if (key === "replaceBuiltin") root.replaceBuiltin()
+    else if (key === "replaceBuiltin") root.copyReplaceCommand()
     else if (key === "overviewShortcut") root.startRecording()
     else if (root.isMonitorSection(key)) root.chooseMonitorColor(root.monitorOf(key), root.selectedIndex)
     else if (root.specFor(key) && root.specFor(key).type === "bool") root.flip(key)
@@ -954,46 +930,64 @@ Panel {
 
           // ---------- Built-in still on the bar ----------
           // A fresh install lands next to Omarchy's own workspaces, which then
-          // show twice and keep the layout refresh to themselves.
-          Item {
+          // show twice and keep the layout refresh to themselves. Hoverview
+          // does not edit the bar layout itself (see replaceCommand).
+          Column {
             visible: root.builtinOnBar
             width: parent.width
-            implicitHeight: visible ? Math.max(builtinText.implicitHeight, replaceButton.implicitHeight) : 0
+            spacing: builtinText.anchors.leftMargin / 2
 
-            Text {
-              id: builtinText
-              textFormat: Text.PlainText
-              anchors.left: parent.left
-              anchors.leftMargin: Style.space(10)
-              anchors.right: replaceButton.left
-              anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              text: "Omarchy's own workspaces are also on the bar"
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.WordWrap
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(builtinText.implicitHeight, replaceButton.implicitHeight)
+
+              Text {
+                id: builtinText
+                textFormat: Text.PlainText
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(10)
+                anchors.right: replaceButton.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Omarchy's own workspaces are also on the bar. To replace them, run this in a terminal:"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+              }
+
+              Button {
+                id: replaceButton
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.copied ? "Copied" : "Copy"
+                iconText: "\uDB80\uDD8F"
+                iconSize: Style.font.body
+                fontSize: Style.font.bodySmall
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                horizontalPadding: Style.spacing.lg
+                verticalPadding: Style.spacing.controlPaddingY
+                bordered: true
+                hasCursor: root.cursorAt("replaceBuiltin")
+                onClicked: root.copyReplaceCommand()
+                tooltipText: "Copy the commands that put Hoverview where Omarchy's workspaces are and take those off the bar"
+                onHovered: function(isHovered) {
+                  if (isHovered) root.setCursor("replaceBuiltin", 0)
+                }
+              }
             }
 
-            Button {
-              id: replaceButton
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              text: "Replace them"
-              iconText: "\uDB81\uDCE1"
-              iconSize: Style.font.body
-              fontSize: Style.font.bodySmall
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              horizontalPadding: Style.spacing.lg
-              verticalPadding: Style.spacing.controlPaddingY
-              bordered: true
-              hasCursor: root.cursorAt("replaceBuiltin")
-              onClicked: root.replaceBuiltin()
-              tooltipText: "Put Hoverview where Omarchy's workspaces are and take those off the bar"
-              onHovered: function(isHovered) {
-                if (isHovered) root.setCursor("replaceBuiltin", 0)
-              }
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              leftPadding: builtinText.anchors.leftMargin
+              rightPadding: builtinText.anchors.leftMargin
+              text: root.replaceCommand
+              color: root.dim
+              font.family: "monospace"
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WrapAnywhere
             }
           }
 
