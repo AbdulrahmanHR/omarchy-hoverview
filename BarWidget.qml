@@ -462,18 +462,20 @@ BarWidget {
     bindTimer.stop()
     root.bindPending = false
     if (bindCheck.running) bindCheck.running = false
-    var ownerId = root.bindOwnerId
-    var needsUnregister = (root.registeredBind || root.bindInFlight || bindEval.running) && ownerId !== ""
+    var cleanupOwners = []
+    if (root.registeredBind && root.activeBindOwnerId !== "") cleanupOwners.push(root.activeBindOwnerId)
+    if ((root.bindInFlight || bindEval.running) && root.pendingBindOwnerId !== "") cleanupOwners.push(root.pendingBindOwnerId)
     if (bindEval.running) bindEval.running = false
     root.bindGen++
     if (root.isPeeking && root.originalWorkspaceId !== -1) {
       Quickshell.execDetached(["hyprctl", "dispatch", root.focusWorkspaceCommand(root.originalWorkspaceId)])
     }
-    if (needsUnregister) {
+    if (cleanupOwners.length > 0) {
       root.registeredBind = false
       root.bindInFlight = false
-      root.bindOwnerId = ""
-      root.unregisterBindsDetached(ownerId)
+      root.activeBindOwnerId = ""
+      root.pendingBindOwnerId = ""
+      root.unregisterBindsDetached(cleanupOwners)
     }
   }
 
@@ -672,7 +674,8 @@ BarWidget {
   readonly property string overviewEvent: "hoverview overview"
   readonly property string bindInstanceId: "hw_" + Date.now() + "_" + Math.floor(Math.random() * 1000000000)
   property int bindGen: 0
-  property string bindOwnerId: ""
+  property string activeBindOwnerId: ""
+  property string pendingBindOwnerId: ""
   property string bindError: ""
   property bool bindBusy: false
   property bool bindPending: false
@@ -708,12 +711,13 @@ BarWidget {
       if (bindCheck.running) bindCheck.running = false
       if (root.monitor !== null && root.QsWindow.window !== null) {
         var hadInFlight = root.bindInFlight || bindEval.running
-        var staleOwner = root.bindOwnerId
+        var staleOwner = root.pendingBindOwnerId
         if (bindEval.running) bindEval.running = false
         root.bindBusy = false
         root.bindInFlight = false
         root.registeredBind = false
-        root.bindOwnerId = ""
+        root.activeBindOwnerId = ""
+        root.pendingBindOwnerId = ""
         root.bindGen++
         if (hadInFlight && staleOwner !== "") {
           root.tombstoneOwnerDetached(staleOwner)
@@ -750,14 +754,18 @@ BarWidget {
     return lines.join("\n")
   }
 
-  function tombstoneLuaPrefix(ownerId) {
-    return [
+  function tombstoneLuaPrefix(ownerIds) {
+    var ids = Array.isArray(ownerIds) ? ownerIds : [ownerIds]
+    var lines = [
       "__hoverview_dead = __hoverview_dead or {}",
       "local n = 0",
       "for _ in pairs(__hoverview_dead) do n = n + 1 end",
-      "if n > 64 then __hoverview_dead = {} end",
-      '__hoverview_dead["' + ownerId + '"] = true'
+      "if n > 64 then __hoverview_dead = {} end"
     ]
+    for (var i = 0; i < ids.length; i++) {
+      if (ids[i]) lines.push('__hoverview_dead["' + ids[i] + '"] = true')
+    }
+    return lines
   }
 
   function runHyprEvalDetached(tag, lua) {
@@ -782,7 +790,7 @@ BarWidget {
     root.bindGen++
     var gen = root.bindGen
     var ownerId = root.bindInstanceId + "_" + gen
-    root.bindOwnerId = ownerId
+    root.pendingBindOwnerId = ownerId
     root.bindCombo = combo
     root.bindLuaText = root.bindLua(combo, ownerId)
     bindCheck.gen = gen
@@ -792,18 +800,35 @@ BarWidget {
   }
 
   function tombstoneOwnerDetached(ownerId) {
-    root.runHyprEvalDetached("hoverview-tombstone", root.tombstoneLuaPrefix(ownerId).join("\n"))
+    root.runHyprEvalDetached("hoverview-tombstone", root.tombstoneLuaPrefix([ownerId]).join("\n"))
   }
 
-  function unregisterBindsDetached(ownerId) {
+  function unregisterBindsDetached(ownerIds) {
+    var ids = []
+    var seen = {}
+    var raw = Array.isArray(ownerIds) ? ownerIds : [ownerIds]
+    for (var i = 0; i < raw.length; i++) {
+      var id = raw[i]
+      if (id && !seen[id]) {
+        seen[id] = true
+        ids.push(id)
+      }
+    }
+    if (ids.length === 0) return
     var lines = [
       "__hoverview_binds = __hoverview_binds or {}",
       "__hoverview_bind_owners = __hoverview_bind_owners or {}"
-    ].concat(root.tombstoneLuaPrefix(ownerId)).concat([
-      'local is_owner = (__hoverview_owner == "' + ownerId + '")',
+    ].concat(root.tombstoneLuaPrefix(ids)).concat([
+      "local targets = {}"
+    ])
+    for (var j = 0; j < ids.length; j++) {
+      lines.push('targets["' + ids[j] + '"] = true')
+    }
+    lines = lines.concat([
+      "local is_owner = (targets[__hoverview_owner] == true)",
       "if is_owner then __hoverview_owner = nil end",
       "for id, b in pairs(__hoverview_binds) do",
-      '  if __hoverview_bind_owners[id] == "' + ownerId + '" or (is_owner and __hoverview_bind_owners[id] == nil) then',
+      "  if targets[__hoverview_bind_owners[id]] or (is_owner and __hoverview_bind_owners[id] == nil) then",
       "    b:set_enabled(false)",
       "    __hoverview_bind_owners[id] = nil",
       "  end",
@@ -846,14 +871,19 @@ BarWidget {
       Qt.callLater(function() {
         if (root.destroying || !root.bindLeader || gen !== root.bindGen) {
           if (gen === root.bindGen) {
+            root.pendingBindOwnerId = ""
             root.bindBusy = false
             root.bindPending = false
           }
           return
         }
-        if (root.bindExit !== 0) root.bindFinished("hyprctl configerrors failed")
-        else if (String(bindCheckOut.text).trim() !== "") root.bindFinished("Hyprland config has errors; overview shortcut not registered")
-        else {
+        if (root.bindExit !== 0) {
+          root.pendingBindOwnerId = ""
+          root.bindFinished("hyprctl configerrors failed")
+        } else if (String(bindCheckOut.text).trim() !== "") {
+          root.pendingBindOwnerId = ""
+          root.bindFinished("Hyprland config has errors; overview shortcut not registered")
+        } else {
           bindEval.gen = gen
           bindEval.ownerId = ownerId
           root.bindInFlight = true
@@ -873,17 +903,23 @@ BarWidget {
     onRunningChanged: {
       if (!running) {
         var gen = bindEval.gen
+        var ownerId = bindEval.ownerId
         Qt.callLater(function() {
           if (root.destroying || !root.bindLeader || gen !== root.bindGen) {
             if (gen === root.bindGen) {
               root.bindInFlight = false
+              root.pendingBindOwnerId = ""
               root.bindBusy = false
               root.bindPending = false
             }
             return
           }
           root.bindInFlight = false
-          if (bindEval.exitCode === 0) root.registeredBind = root.bindCombo !== ""
+          root.pendingBindOwnerId = ""
+          if (bindEval.exitCode === 0) {
+            root.registeredBind = root.bindCombo !== ""
+            root.activeBindOwnerId = root.bindCombo !== "" ? ownerId : ""
+          }
           root.bindFinished(bindEval.exitCode === 0 ? "" : "Could not register the overview shortcut")
         })
       }
