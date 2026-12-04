@@ -24,9 +24,12 @@ Panel {
     '[ ! -L "$lock" ] || exit 8',
     'exec {fd}>>"$lock" || exit 8',
     'flock -w 5 "$fd" || exit 7',
-    // Omarchy's own writer replaces the file and drops its ACL entries, so a
-    // shell.json that carries an ACL (ls marks it with "+") is left alone.
-    // Resolved after the lock, so it is the file the writer will use.
+    // `omarchy bar set` asks the running shell to change its own in-memory
+    // config and save it later with its own atomic write, which keeps the mode
+    // but not an ACL. Hoverview cannot tie a check now to where that write
+    // lands, so a shell.json that is a symlink (it could be retargeted before
+    // the write) or that carries an ACL (ls marks it with "+") is not touched.
+    '[ ! -L "$link" ] || exit 12',
     'f=$(readlink -f -- "$link") || exit 4',
     'if [ -e "$f" ]; then',
     '  case "$(ls -ld -- "$f" 2>/dev/null | cut -d" " -f1)" in *+) exit 12 ;; esac',
@@ -369,7 +372,7 @@ Panel {
     } else if (code === 11) {
       root.errorText = "shell.json now points elsewhere, try again"
     } else if (code === 12) {
-      root.errorText = "shell.json has an ACL; edit it manually"
+      root.errorText = "shell.json is a symlink or has an ACL; edit it manually"
     } else if (code === 10) {
       root.errorText = "Could not keep shell.json's permissions, nothing changed"
     } else if (code === 9) {
@@ -453,7 +456,7 @@ Panel {
     } else if (writeProc.exitCode === 7 || writeProc.exitCode === 8) {
       root.errorText = "Another save is in progress, try again"
     } else if (writeProc.exitCode === 12) {
-      root.errorText = "shell.json has an ACL that Omarchy's writer would drop; edit it manually"
+      root.errorText = "shell.json is a symlink or has an ACL, which Omarchy's writer would not keep; edit it manually"
     } else {
       var lines = String(writeErr.text || "").trim().split("\n")
       var last = lines[lines.length - 1].trim()
