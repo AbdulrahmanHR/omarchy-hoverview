@@ -28,6 +28,7 @@ Panel {
   // Omarchy's own workspaces widget, which Hoverview replaces, is on the bar
   property bool builtinOnBar: false
   property bool replacing: false
+  property bool replaceQueued: false
   property bool readQueued: false
   // Bumped per write; a read that began before a write is stale
   property int writeGen: 0
@@ -40,7 +41,7 @@ Panel {
   // Set by BarWidget: why the bind could not be registered, if it could not
   property string bindError: ""
 
-  readonly property bool busy: writeProc.running || writeDebounce.running || Object.keys(root.pending).length > 0
+  readonly property bool busy: writeProc.running || replaceProc.running || root.replaceQueued || writeDebounce.running || Object.keys(root.pending).length > 0
 
   readonly property color foreground: bar ? bar.foreground : Color.foreground
   readonly property color urgent: bar ? bar.urgent : Color.urgent
@@ -201,7 +202,7 @@ Panel {
   }
 
   function refresh() {
-    if (readProc.running || writeProc.running) {
+    if (readProc.running || writeProc.running || replaceProc.running) {
       root.readQueued = true
       return
     }
@@ -273,9 +274,20 @@ Panel {
   ].join("\n")
 
   function replaceBuiltin() {
-    if (root.replacing || replaceProc.running) return
-    root.replacing = true
+    if (root.replaceQueued || replaceProc.running) return
+    // Joins the same queue as the settings writes: any pending setting is
+    // saved first, and nothing else touches shell.json while it runs.
+    root.replaceQueued = true
     root.errorText = ""
+    writeDebounce.stop()
+    root.flush()
+  }
+
+  // Called by flush() once no settings write is running or pending
+  function startReplace() {
+    root.replaceQueued = false
+    root.replacing = true
+    root.writeGen++
     replaceProc.exitCode = -1
     replaceProc.command = ["bash", "-c", root.replaceScript, "hoverview-replace", root.shellConfigPath, root.pluginId]
     replaceProc.running = true
@@ -309,7 +321,7 @@ Panel {
     } else {
       root.errorText = "Could not save shell.json"
     }
-    root.refresh()
+    root.flush()
   }
 
   // ---------------------------------------------------------------- writing
@@ -333,8 +345,12 @@ Panel {
 
   // One `omarchy bar set` at a time; the config is read back after the last
   function flush() {
-    if (writeProc.running) return
+    if (writeProc.running || replaceProc.running) return
     var keys = Object.keys(root.pending)
+    if (keys.length === 0 && root.replaceQueued) {
+      root.startReplace()
+      return
+    }
     if (keys.length === 0) {
       root.refresh()
       return
