@@ -17,6 +17,16 @@ Panel {
   property Item anchorItem: null
 
   readonly property string pluginId: "io.github.abdulrahmanhr.hoverview"
+  // Shared by every Hoverview instance so their shell.json writes never overlap
+  readonly property string lockPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hoverview-shell-config.lock"
+  readonly property string setScript: [
+    'lock=$1; shift',
+    '[ ! -L "$lock" ] || exit 8',
+    'exec {fd}>>"$lock" || exit 8',
+    'flock -w 5 "$fd" || exit 7',
+    // The command does not inherit the lock fd, so nothing it leaves running can hold the lock
+    '"$@" {fd}>&-'
+  ].join("\n")
   readonly property string shellConfigPath: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
   readonly property string themeDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
 
@@ -252,10 +262,18 @@ Panel {
   // it always works on what is on disk at that moment, never on a FileView's
   // cached copy, and only the bar layout changes. Paths and ids are passed
   // as argv. Exit codes: 2 no bar layout, 3 nothing to replace, 4 could not
-  // read or parse, 5 could not write, 6 the saved file failed the check.
+  // read or parse, 5 could not write, 6 the saved file failed the check,
+  // 7 another Hoverview write held the lock too long, 8 unusable lock file,
+  // 9 shell.json changed while the edit was prepared (nothing was written).
   readonly property string replaceScript: [
     // Resolve a symlinked shell.json so the rename replaces its target, not the link
-    'f=$(readlink -f -- "$1") || exit 4; id=$2',
+    'f=$(readlink -f -- "$1") || exit 4; id=$2; lock=$3',
+    // One writer at a time across every Hoverview instance (one per monitor)
+    '[ ! -L "$lock" ] || exit 8',
+    'exec {fd}>>"$lock" || exit 8',
+    'flock -w 5 "$fd" || exit 7',
+    // Revision the edit is based on; checked again right before the rename
+    'rev=$(sha256sum -- "$f" 2>/dev/null) || exit 4',
     'def_='  + "'" + 'def eid: if type=="string" then . elif type=="object" then ((.id // "") | tostring) else "" end;' + "'",
     '[ -f "$f" ] && jq -e . "$f" >/dev/null 2>&1 || exit 4',
     'jq -e "$def_"\'(.bar.layout | type) == "object"\' "$f" >/dev/null || exit 2',
@@ -269,6 +287,7 @@ Panel {
       ' | .value | to_entries[] | select(.value | eid == "omarchy.workspaces") | ["bar", "layout", $k, .key]] as $ws' +
       ' | setpath($ws[0]; $own) | delpaths($ws[1:])\' "$f" >"$tmp" || exit 5',
     'chmod --reference="$f" "$tmp" 2>/dev/null',
+    '[ "$(sha256sum -- "$f" 2>/dev/null)" = "$rev" ] || exit 9',
     'mv -f "$tmp" "$f" || exit 5',
     'jq -e --arg id "$id" "$def_"\'[.bar.layout[] | arrays | .[] | eid] as $ids | ($ids | index("omarchy.workspaces")) == null and ($ids | map(select(. == $id)) | length) == 1\' "$f" >/dev/null || exit 6'
   ].join("\n")
@@ -289,7 +308,7 @@ Panel {
     root.replacing = true
     root.writeGen++
     replaceProc.exitCode = -1
-    replaceProc.command = ["bash", "-c", root.replaceScript, "hoverview-replace", root.shellConfigPath, root.pluginId]
+    replaceProc.command = ["bash", "-c", root.replaceScript, "hoverview-replace", root.shellConfigPath, root.pluginId, root.lockPath]
     replaceProc.running = true
   }
 
@@ -318,6 +337,10 @@ Panel {
       root.errorText = "Could not read shell.json"
     } else if (code === 6) {
       root.errorText = "Could not confirm the change in shell.json"
+    } else if (code === 7 || code === 8) {
+      root.errorText = "Another save is in progress, try again"
+    } else if (code === 9) {
+      root.errorText = "shell.json changed meanwhile, try again"
     } else {
       root.errorText = "Could not save shell.json"
     }
@@ -362,7 +385,8 @@ Panel {
     root.pending = queued
     writeProc.key = key
     writeProc.value = value
-    writeProc.command = ["omarchy", "bar", "set", root.pluginId, key, JSON.stringify(value), "--json"]
+    writeProc.command = ["bash", "-c", root.setScript, "hoverview-set", root.lockPath,
+      "omarchy", "bar", "set", root.pluginId, key, JSON.stringify(value), "--json"]
     root.writeGen++
     writeProc.exitCode = -1
     writeProc.running = true
@@ -393,6 +417,8 @@ Panel {
   function writeFinished() {
     if (writeProc.exitCode === 0) {
       root.errorText = ""
+    } else if (writeProc.exitCode === 7 || writeProc.exitCode === 8) {
+      root.errorText = "Another save is in progress, try again"
     } else {
       var lines = String(writeErr.text || "").trim().split("\n")
       var last = lines[lines.length - 1].trim()
