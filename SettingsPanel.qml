@@ -20,10 +20,17 @@ Panel {
   // Shared by every Hoverview instance so their shell.json writes never overlap
   readonly property string lockPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hoverview-shell-config.lock"
   readonly property string setScript: [
-    'lock=$1; shift',
+    'lock=$1; link=$2; shift 2',
     '[ ! -L "$lock" ] || exit 8',
     'exec {fd}>>"$lock" || exit 8',
     'flock -w 5 "$fd" || exit 7',
+    // Omarchy's own writer replaces the file and drops its ACL entries, so a
+    // shell.json that carries an ACL (ls marks it with "+") is left alone.
+    // Resolved after the lock, so it is the file the writer will use.
+    'f=$(readlink -f -- "$link") || exit 4',
+    'if [ -e "$f" ]; then',
+    '  case "$(ls -ld -- "$f" 2>/dev/null | cut -d" " -f1)" in *+) exit 12 ;; esac',
+    'fi',
     // The command does not inherit the lock fd, so nothing it leaves running can hold the lock
     '"$@" {fd}>&-'
   ].join("\n")
@@ -265,14 +272,17 @@ Panel {
   // read or parse, 5 could not write, 6 the saved file failed the check,
   // 7 another Hoverview write held the lock too long, 8 unusable lock file,
   // 9 shell.json changed while the edit was prepared (nothing was written),
-  // 10 owner, mode or ACL could not be preserved (nothing was written).
+  // 10 owner, mode or ACL could not be preserved (nothing was written),
+  // 11 the shell.json link now points elsewhere (nothing was written).
   readonly property string replaceScript: [
     // Resolve a symlinked shell.json so the rename replaces its target, not the link
-    'f=$(readlink -f -- "$1") || exit 4; id=$2; lock=$3',
+    'link=$1; id=$2; lock=$3',
     // One writer at a time across every Hoverview instance (one per monitor)
     '[ ! -L "$lock" ] || exit 8',
     'exec {fd}>>"$lock" || exit 8',
     'flock -w 5 "$fd" || exit 7',
+    // Resolved only once the lock is held; checked again right before the rename
+    'f=$(readlink -f -- "$link") || exit 4',
     // Revision the edit is based on; checked again right before the rename
     'rev=$(sha256sum -- "$f" 2>/dev/null) || exit 4',
     'def_='  + "'" + 'def eid: if type=="string" then . elif type=="object" then ((.id // "") | tostring) else "" end;' + "'",
@@ -304,6 +314,7 @@ Panel {
     '  case "$(perm "$f")" in *+) exit 10 ;; esac',
     'fi',
     '[ "$(sha256sum -- "$f" 2>/dev/null)" = "$rev" ] || exit 9',
+    '[ "$(readlink -f -- "$link")" = "$f" ] || exit 11',
     'mv -f "$tmp" "$f" || exit 5',
     'jq -e --arg id "$id" "$def_"\'[.bar.layout[] | arrays | .[] | eid] as $ids | ($ids | index("omarchy.workspaces")) == null and ($ids | map(select(. == $id)) | length) == 1\' "$f" >/dev/null || exit 6'
   ].join("\n")
@@ -355,6 +366,10 @@ Panel {
       root.errorText = "Could not confirm the change in shell.json"
     } else if (code === 7 || code === 8) {
       root.errorText = "Another save is in progress, try again"
+    } else if (code === 11) {
+      root.errorText = "shell.json now points elsewhere, try again"
+    } else if (code === 12) {
+      root.errorText = "shell.json has an ACL; edit it manually"
     } else if (code === 10) {
       root.errorText = "Could not keep shell.json's permissions, nothing changed"
     } else if (code === 9) {
@@ -403,7 +418,7 @@ Panel {
     root.pending = queued
     writeProc.key = key
     writeProc.value = value
-    writeProc.command = ["bash", "-c", root.setScript, "hoverview-set", root.lockPath,
+    writeProc.command = ["bash", "-c", root.setScript, "hoverview-set", root.lockPath, root.shellConfigPath,
       "omarchy", "bar", "set", root.pluginId, key, JSON.stringify(value), "--json"]
     root.writeGen++
     writeProc.exitCode = -1
@@ -437,6 +452,8 @@ Panel {
       root.errorText = ""
     } else if (writeProc.exitCode === 7 || writeProc.exitCode === 8) {
       root.errorText = "Another save is in progress, try again"
+    } else if (writeProc.exitCode === 12) {
+      root.errorText = "shell.json has an ACL that Omarchy's writer would drop; edit it manually"
     } else {
       var lines = String(writeErr.text || "").trim().split("\n")
       var last = lines[lines.length - 1].trim()
