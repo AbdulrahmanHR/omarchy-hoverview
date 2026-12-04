@@ -29,8 +29,19 @@ Panel {
     // but not an ACL. Hoverview cannot tie a check now to where that write
     // lands, so a shell.json that is a symlink (it could be retargeted before
     // the write) or that carries an ACL (ls marks it with "+") is not touched.
-    '[ ! -L "$link" ] || exit 12',
+    // Nor is it touched when any part of the path is a symlink or the folder
+    // has an ACL (a default ACL would be inherited by the shell's new file).
+    // $HOME itself may be a symlink or mount point, so the path is compared
+    // after resolving only that part.
     'f=$(readlink -f -- "$link") || exit 4',
+    'want=$link',
+    'case "$link" in "$HOME"/*) want="$(realpath -- "$HOME")/${link#"$HOME"/}" ;; esac',
+    '[ ! -L "$link" ] && [ "$f" = "$want" ] || exit 12',
+    'dir=$(dirname -- "$f")',
+    'case "$(ls -ld -- "$dir" 2>/dev/null | cut -d" " -f1)" in ""|*+) exit 12 ;; esac',
+    'if command -v getfacl >/dev/null 2>&1; then',
+    '  [ -z "$(getfacl -p -d --omit-header -- "$dir" 2>/dev/null)" ] || exit 12',
+    'fi',
     'if [ -e "$f" ]; then',
     '  case "$(ls -ld -- "$f" 2>/dev/null | cut -d" " -f1)" in *+) exit 12 ;; esac',
     'fi',
@@ -276,7 +287,7 @@ Panel {
   // 7 another Hoverview write held the lock too long, 8 unusable lock file,
   // 9 shell.json changed while the edit was prepared (nothing was written),
   // 10 owner, mode or ACL could not be preserved (nothing was written),
-  // 11 the shell.json link now points elsewhere (nothing was written).
+  // 11 the shell.json link or its folder now points elsewhere (nothing was written).
   readonly property string replaceScript: [
     // Resolve a symlinked shell.json so the rename replaces its target, not the link
     'link=$1; id=$2; lock=$3',
@@ -286,6 +297,7 @@ Panel {
     'flock -w 5 "$fd" || exit 7',
     // Resolved only once the lock is held; checked again right before the rename
     'f=$(readlink -f -- "$link") || exit 4',
+    'dirid=$(stat -c "%d:%i" -- "$(dirname -- "$f")") || exit 4',
     // Revision the edit is based on; checked again right before the rename
     'rev=$(sha256sum -- "$f" 2>/dev/null) || exit 4',
     'def_='  + "'" + 'def eid: if type=="string" then . elif type=="object" then ((.id // "") | tostring) else "" end;' + "'",
@@ -317,7 +329,7 @@ Panel {
     '  case "$(perm "$f")" in *+) exit 10 ;; esac',
     'fi',
     '[ "$(sha256sum -- "$f" 2>/dev/null)" = "$rev" ] || exit 9',
-    '[ "$(readlink -f -- "$link")" = "$f" ] || exit 11',
+    '[ "$(readlink -f -- "$link")" = "$f" ] && [ "$(stat -c "%d:%i" -- "$(dirname -- "$f")" 2>/dev/null)" = "$dirid" ] || exit 11',
     'mv -f "$tmp" "$f" || exit 5',
     'jq -e --arg id "$id" "$def_"\'[.bar.layout[] | arrays | .[] | eid] as $ids | ($ids | index("omarchy.workspaces")) == null and ($ids | map(select(. == $id)) | length) == 1\' "$f" >/dev/null || exit 6'
   ].join("\n")
@@ -372,7 +384,7 @@ Panel {
     } else if (code === 11) {
       root.errorText = "shell.json now points elsewhere, try again"
     } else if (code === 12) {
-      root.errorText = "shell.json is a symlink or has an ACL; edit it manually"
+      root.errorText = "shell.json's folder or path has a symlink or ACL that Omarchy's writer would not respect; edit it manually"
     } else if (code === 10) {
       root.errorText = "Could not keep shell.json's permissions, nothing changed"
     } else if (code === 9) {
@@ -456,7 +468,7 @@ Panel {
     } else if (writeProc.exitCode === 7 || writeProc.exitCode === 8) {
       root.errorText = "Another save is in progress, try again"
     } else if (writeProc.exitCode === 12) {
-      root.errorText = "shell.json is a symlink or has an ACL, which Omarchy's writer would not keep; edit it manually"
+      root.errorText = "shell.json's folder or path has a symlink or ACL that Omarchy's writer would not respect; edit it manually"
     } else {
       var lines = String(writeErr.text || "").trim().split("\n")
       var last = lines[lines.length - 1].trim()
