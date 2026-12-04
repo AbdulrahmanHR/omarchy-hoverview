@@ -264,7 +264,8 @@ Panel {
   // as argv. Exit codes: 2 no bar layout, 3 nothing to replace, 4 could not
   // read or parse, 5 could not write, 6 the saved file failed the check,
   // 7 another Hoverview write held the lock too long, 8 unusable lock file,
-  // 9 shell.json changed while the edit was prepared (nothing was written).
+  // 9 shell.json changed while the edit was prepared (nothing was written),
+  // 10 owner, mode or ACL could not be preserved (nothing was written).
   readonly property string replaceScript: [
     // Resolve a symlinked shell.json so the rename replaces its target, not the link
     'f=$(readlink -f -- "$1") || exit 4; id=$2; lock=$3',
@@ -280,13 +281,28 @@ Panel {
     'jq -e --arg id "$id" "$def_"\'any(.bar.layout[]; type == "array" and any(.[]; eid == "omarchy.workspaces"))\' "$f" >/dev/null || exit 3',
     'tmp=$(mktemp "$f.XXXXXX") || exit 5',
     'trap \'rm -f "$tmp"\' EXIT',
+    // Stage on a copy of the original so owner, mode and access ACL carry over:
+    // drop whatever the directory's default ACL gave the new file, copy the
+    // source's metadata, then let jq rewrite the content in place.
+    'command -v setfacl >/dev/null 2>&1 && { setfacl -b -- "$tmp" || exit 10; }',
+    'cp --preserve=mode,ownership,xattr -- "$f" "$tmp" 2>/dev/null || exit 10',
     'jq --arg id "$id" "$def_"\'' +
       '(first(.bar.layout[] | arrays | .[] | select(eid == $id)) // {id: $id}) as $own' +
       ' | .bar.layout |= map_values(if type == "array" then map(select(eid != $id)) else . end)' +
       ' | [.bar.layout | to_entries[] | select(.value | type == "array") | .key as $k' +
       ' | .value | to_entries[] | select(.value | eid == "omarchy.workspaces") | ["bar", "layout", $k, .key]] as $ws' +
       ' | setpath($ws[0]; $own) | delpaths($ws[1:])\' "$f" >"$tmp" || exit 5',
-    'chmod --reference="$f" "$tmp" 2>/dev/null',
+    // The staged file must match the original exactly, or nothing is written
+    '[ "$(stat -c "%u:%g:%a" -- "$f")" = "$(stat -c "%u:%g:%a" -- "$tmp")" ] || exit 10',
+    // ls marks any ACL with "+": the staged file must match the original either way
+    'perm() { ls -ld -- "$1" 2>/dev/null | cut -d" " -f1; }',
+    '[ -n "$(perm "$f")" ] && [ "$(perm "$f")" = "$(perm "$tmp")" ] || exit 10',
+    'if command -v getfacl >/dev/null 2>&1; then',
+    '  [ "$(getfacl -p --omit-header -- "$f" 2>/dev/null)" = "$(getfacl -p --omit-header -- "$tmp" 2>/dev/null)" ] || exit 10',
+    'else',
+    // Without getfacl an ACL's entries cannot be compared, so a file that has one is left alone
+    '  case "$(perm "$f")" in *+) exit 10 ;; esac',
+    'fi',
     '[ "$(sha256sum -- "$f" 2>/dev/null)" = "$rev" ] || exit 9',
     'mv -f "$tmp" "$f" || exit 5',
     'jq -e --arg id "$id" "$def_"\'[.bar.layout[] | arrays | .[] | eid] as $ids | ($ids | index("omarchy.workspaces")) == null and ($ids | map(select(. == $id)) | length) == 1\' "$f" >/dev/null || exit 6'
@@ -339,6 +355,8 @@ Panel {
       root.errorText = "Could not confirm the change in shell.json"
     } else if (code === 7 || code === 8) {
       root.errorText = "Another save is in progress, try again"
+    } else if (code === 10) {
+      root.errorText = "Could not keep shell.json's permissions, nothing changed"
     } else if (code === 9) {
       root.errorText = "shell.json changed meanwhile, try again"
     } else {
