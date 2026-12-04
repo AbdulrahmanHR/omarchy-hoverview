@@ -7,7 +7,7 @@ import qs.Commons
 import qs.Ui
 
 // Hoverview settings card. It reads the widget's shell.json entry through
-// the shell's IPC and writes with `omarchy bar set`, so any bar widget can
+// the shell's IPC and writes through the shell's commands, so any bar widget can
 // host it: load this file, inject `bar` and `anchorItem`, call open/close/toggle.
 Panel {
   id: root
@@ -19,34 +19,91 @@ Panel {
   readonly property string pluginId: "io.github.abdulrahmanhr.hoverview"
   // Shared by every Hoverview instance so their shell.json writes never overlap
   readonly property string lockPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hoverview-shell-config.lock"
-  readonly property string setScript: [
-    'lock=$1; link=$2; shift 2',
+  // Every change goes through the running shell: `omarchy bar set` for a
+  // setting, `omarchy plugin enable`/`disable` for "Replace them". The shell
+  // edits its in-memory config and saves it later with its own atomic write,
+  // so it is the only writer of shell.json and applies changes one at a time.
+  // That save runs by path and cannot be tied to a folder Hoverview checked,
+  // so this script, under the shared lock:
+  //  - refuses a path with a symlinked part (only $HOME itself may be one, so
+  //    the path is compared after resolving that part), a folder with any ACL
+  //    (a default ACL would be inherited by the new file) or an ACL'd file;
+  //  - waits until the file on disk equals the shell's config, so nothing is
+  //    sent while a save, or a reload of an outside edit, is still pending;
+  //  - after each change, holds the lock until the file at the checked path,
+  //    in the checked folder, equals the shell's config and contains the
+  //    change, and checks again that no symlink or ACL appeared meanwhile.
+  // Exit codes: 1 the command failed (its stderr says why), 3 nothing to
+  // replace, 4 could not resolve the path, 7 another Hoverview write held the
+  // lock too long, 8 unusable lock file, 11 the path or folder changed while
+  // the shell was saving, 12 symlink or ACL (nothing sent), 13 the save was
+  // not seen within 5 s, 14 the file did not match the shell's config before
+  // the change (nothing sent).
+  // Arguments: lock, shell.json path, plugin id, then "set" key json-value, or "replace".
+  readonly property string writeScript: [
+    'lock=$1; link=$2; id=$3; op=$4',
     '[ ! -L "$lock" ] || exit 8',
     'exec {fd}>>"$lock" || exit 8',
-    'flock -w 5 "$fd" || exit 7',
-    // `omarchy bar set` asks the running shell to change its own in-memory
-    // config and save it later with its own atomic write, which keeps the mode
-    // but not an ACL. Hoverview cannot tie a check now to where that write
-    // lands, so a shell.json that is a symlink (it could be retargeted before
-    // the write) or that carries an ACL (ls marks it with "+") is not touched.
-    // Nor is it touched when any part of the path is a symlink or the folder
-    // has an ACL (a default ACL would be inherited by the shell's new file).
-    // $HOME itself may be a symlink or mount point, so the path is compared
-    // after resolving only that part.
+    'flock -w 30 "$fd" || exit 7',
     'f=$(readlink -f -- "$link") || exit 4',
     'want=$link',
     'case "$link" in "$HOME"/*) want="$(realpath -- "$HOME")/${link#"$HOME"/}" ;; esac',
-    '[ ! -L "$link" ] && [ "$f" = "$want" ] || exit 12',
     'dir=$(dirname -- "$f")',
-    'case "$(ls -ld -- "$dir" 2>/dev/null | cut -d" " -f1)" in ""|*+) exit 12 ;; esac',
-    'if command -v getfacl >/dev/null 2>&1; then',
-    '  [ -z "$(getfacl -p -d --omit-header -- "$dir" 2>/dev/null)" ] || exit 12',
-    'fi',
-    'if [ -e "$f" ]; then',
-    '  case "$(ls -ld -- "$f" 2>/dev/null | cut -d" " -f1)" in *+) exit 12 ;; esac',
-    'fi',
-    // The command does not inherit the lock fd, so nothing it leaves running can hold the lock
-    '"$@" {fd}>&-'
+    'dirid=$(stat -c "%d:%i" -- "$dir") || exit 4',
+    // 0 while shell.json is still the plain, ACL-free file in the folder checked first
+    'same() {',
+    '  [ ! -L "$link" ] && [ "$(readlink -f -- "$link")" = "$want" ] && [ "$f" = "$want" ] || return 1',
+    '  [ "$(stat -c "%d:%i" -- "$dir" 2>/dev/null)" = "$dirid" ] || return 1',
+    '  case "$(ls -ld -- "$dir" 2>/dev/null | cut -d" " -f1)" in ""|*+) return 1 ;; esac',
+    '  if command -v getfacl >/dev/null 2>&1; then',
+    '    [ -z "$(getfacl -p -d --omit-header -- "$dir" 2>/dev/null)" ] || return 1',
+    '  fi',
+    '  [ ! -e "$f" ] || case "$(ls -ld -- "$f" 2>/dev/null | cut -d" " -f1)" in *+) return 1 ;; esac',
+    '}',
+    'same || exit 12',
+    'def=\'def eid: if type == "string" then . elif type == "object" then ((.id // "") | tostring) else "" end;\'',
+    'ms() { local t=${EPOCHREALTIME/[.,]/}; echo $((t / 1000)); }',
+    // Commands never inherit the lock fd, so nothing they leave running can hold the lock
+    'mem() { omarchy-shell shell listShellConfig {fd}>&- 2>/dev/null; }',
+    // The file on disk equals the shell\'s config and matches the jq condition $1
+    'saved() { local p=$1; shift; mem | jq -e --slurpfile d "$f" "$@" "$def . == \\$d[0] and ($p)" >/dev/null 2>&1; }',
+    // Waits up to $3 ms for saved $1, re-checking the destination on every pass; exits $2 on timeout
+    'await() {',
+    '  local p=$1 code=$2 end=$(( $(ms) + $3 )); shift 3',
+    '  while :; do',
+    '    same || exit 11',
+    '    if saved "$p" "$@"; then',
+    // A short settle so the shell has handled its own save before the next change
+    '      sleep 0.2',
+    '      same || exit 11',
+    '      ! saved "$p" "$@" || return 0',
+    '    fi',
+    '    [ "$(ms)" -lt "$end" ] || exit "$code"',
+    '    sleep 0.1',
+    '  done',
+    '}',
+    'await true 14 3000',
+    'case $op in',
+    '  set)',
+    '    omarchy bar set "$id" "$5" "$6" --json {fd}>&- >/dev/null || exit 1',
+    '    await \'any(.bar.layout[]? | arrays | .[] | objects; .id == $id and .[$key] == $v)\' 13 5000 --arg id "$id" --arg key "$5" --argjson v "$6"',
+    '    ;;',
+    '  replace)',
+    '    count=\'[.bar.layout[]? | arrays | .[] | select(eid == "omarchy.workspaces")] | length\'',
+    '    n=$(mem | jq -e "$def $count") || exit 4',
+    '    [ "$n" -gt 0 ] || exit 3',
+    // Hoverview, keeping its settings, moves in front of the first built-in (or is added there)
+    '    omarchy plugin enable "$id" --before omarchy.workspaces {fd}>&- >/dev/null || exit 1',
+    '    await \'any(.bar.layout[]? | arrays | .[]; eid == $id)\' 13 5000 --arg id "$id"',
+    // Each disable takes one built-in off the bar
+    '    while [ "$n" -gt 0 ]; do',
+    '      omarchy plugin disable omarchy.workspaces {fd}>&- >/dev/null || exit 1',
+    '      n=$((n - 1))',
+    '      await "($count) == \\$n" 13 5000 --argjson n "$n"',
+    '    done',
+    '    ;;',
+    '  *) exit 1 ;;',
+    'esac'
   ].join("\n")
   readonly property string shellConfigPath: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
   readonly property string themeDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
@@ -272,67 +329,10 @@ Panel {
 
   // ------------------------------------------------- replacing the built-in
 
-  // A widget plugin may only change its own entry through the shell, and
-  // `omarchy bar` has no way to take a widget off, so the swap edits
-  // shell.json itself: Hoverview takes the built-in's place, keeping its own
-  // settings, and the built-in leaves every section. The shell reloads the
-  // file on save. Only ever run from the button, never on its own.
-  //
-  // The whole read, edit, write and read-back happens inside one short
-  // `jq` run (the way omarchy's own shell-config helpers edit this file), so
-  // it always works on what is on disk at that moment, never on a FileView's
-  // cached copy, and only the bar layout changes. Paths and ids are passed
-  // as argv. Exit codes: 2 no bar layout, 3 nothing to replace, 4 could not
-  // read or parse, 5 could not write, 6 the saved file failed the check,
-  // 7 another Hoverview write held the lock too long, 8 unusable lock file,
-  // 9 shell.json changed while the edit was prepared (nothing was written),
-  // 10 owner, mode or ACL could not be preserved (nothing was written),
-  // 11 the shell.json link or its folder now points elsewhere (nothing was written).
-  readonly property string replaceScript: [
-    // Resolve a symlinked shell.json so the rename replaces its target, not the link
-    'link=$1; id=$2; lock=$3',
-    // One writer at a time across every Hoverview instance (one per monitor)
-    '[ ! -L "$lock" ] || exit 8',
-    'exec {fd}>>"$lock" || exit 8',
-    'flock -w 5 "$fd" || exit 7',
-    // Resolved only once the lock is held; checked again right before the rename
-    'f=$(readlink -f -- "$link") || exit 4',
-    'dirid=$(stat -c "%d:%i" -- "$(dirname -- "$f")") || exit 4',
-    // Revision the edit is based on; checked again right before the rename
-    'rev=$(sha256sum -- "$f" 2>/dev/null) || exit 4',
-    'def_='  + "'" + 'def eid: if type=="string" then . elif type=="object" then ((.id // "") | tostring) else "" end;' + "'",
-    '[ -f "$f" ] && jq -e . "$f" >/dev/null 2>&1 || exit 4',
-    'jq -e "$def_"\'(.bar.layout | type) == "object"\' "$f" >/dev/null || exit 2',
-    'jq -e --arg id "$id" "$def_"\'any(.bar.layout[]; type == "array" and any(.[]; eid == "omarchy.workspaces"))\' "$f" >/dev/null || exit 3',
-    'tmp=$(mktemp "$f.XXXXXX") || exit 5',
-    'trap \'rm -f "$tmp"\' EXIT',
-    // Stage on a copy of the original so owner, mode and access ACL carry over:
-    // drop whatever the directory's default ACL gave the new file, copy the
-    // source's metadata, then let jq rewrite the content in place.
-    'command -v setfacl >/dev/null 2>&1 && { setfacl -b -- "$tmp" || exit 10; }',
-    'cp --preserve=mode,ownership,xattr -- "$f" "$tmp" 2>/dev/null || exit 10',
-    'jq --arg id "$id" "$def_"\'' +
-      '(first(.bar.layout[] | arrays | .[] | select(eid == $id)) // {id: $id}) as $own' +
-      ' | .bar.layout |= map_values(if type == "array" then map(select(eid != $id)) else . end)' +
-      ' | [.bar.layout | to_entries[] | select(.value | type == "array") | .key as $k' +
-      ' | .value | to_entries[] | select(.value | eid == "omarchy.workspaces") | ["bar", "layout", $k, .key]] as $ws' +
-      ' | setpath($ws[0]; $own) | delpaths($ws[1:])\' "$f" >"$tmp" || exit 5',
-    // The staged file must match the original exactly, or nothing is written
-    '[ "$(stat -c "%u:%g:%a" -- "$f")" = "$(stat -c "%u:%g:%a" -- "$tmp")" ] || exit 10',
-    // ls marks any ACL with "+": the staged file must match the original either way
-    'perm() { ls -ld -- "$1" 2>/dev/null | cut -d" " -f1; }',
-    '[ -n "$(perm "$f")" ] && [ "$(perm "$f")" = "$(perm "$tmp")" ] || exit 10',
-    'if command -v getfacl >/dev/null 2>&1; then',
-    '  [ "$(getfacl -p --omit-header -- "$f" 2>/dev/null)" = "$(getfacl -p --omit-header -- "$tmp" 2>/dev/null)" ] || exit 10',
-    'else',
-    // Without getfacl an ACL's entries cannot be compared, so a file that has one is left alone
-    '  case "$(perm "$f")" in *+) exit 10 ;; esac',
-    'fi',
-    '[ "$(sha256sum -- "$f" 2>/dev/null)" = "$rev" ] || exit 9',
-    '[ "$(readlink -f -- "$link")" = "$f" ] && [ "$(stat -c "%d:%i" -- "$(dirname -- "$f")" 2>/dev/null)" = "$dirid" ] || exit 11',
-    'mv -f "$tmp" "$f" || exit 5',
-    'jq -e --arg id "$id" "$def_"\'[.bar.layout[] | arrays | .[] | eid] as $ids | ($ids | index("omarchy.workspaces")) == null and ($ids | map(select(. == $id)) | length) == 1\' "$f" >/dev/null || exit 6'
-  ].join("\n")
+  // Hoverview takes the built-in's place, keeping its own settings, and the
+  // built-in leaves every section. Both steps go through the shell's own
+  // commands (see writeScript), never a direct edit of shell.json, so the
+  // shell stays its only writer. Only ever run from the button, never on its own.
 
   function replaceBuiltin() {
     if (root.replaceQueued || replaceProc.running) return
@@ -350,47 +350,48 @@ Panel {
     root.replacing = true
     root.writeGen++
     replaceProc.exitCode = -1
-    replaceProc.command = ["bash", "-c", root.replaceScript, "hoverview-replace", root.shellConfigPath, root.pluginId, root.lockPath]
+    replaceProc.command = ["bash", "-c", root.writeScript, "hoverview-write", root.lockPath, root.shellConfigPath,
+      root.pluginId, "replace"]
     replaceProc.running = true
   }
 
   Process {
     id: replaceProc
     property int exitCode: -1
+    stderr: StdioCollector {
+      id: replaceErr
+      waitForEnd: true
+    }
     onExited: function(exitCode) { replaceProc.exitCode = exitCode }
     onRunningChanged: {
       if (!running) Qt.callLater(root.replaceFinished)
     }
   }
 
-  // Success is only reported for a run that exited 0, which includes the
-  // read-back check of the saved file.
+  // Message for a failed writeScript run; "" for nothing to report
+  function saveError(code, stderrText, fallback) {
+    if (code === 3) return ""
+    if (code === 4) return "Could not read shell.json"
+    if (code === 7 || code === 8) return "Another save is in progress, try again"
+    if (code === 11) return "shell.json or its folder changed while Omarchy was saving it; check the file"
+    if (code === 12) return "shell.json's folder or path has a symlink or ACL that Omarchy's writer would not respect; edit it manually"
+    if (code === 13) return "Omarchy did not confirm saving the change to shell.json"
+    if (code === 14) return "shell.json does not match Omarchy's settings yet (still saving, or unreadable); nothing changed, try again"
+    var lines = String(stderrText || "").trim().split("\n")
+    var last = lines[lines.length - 1].trim()
+    return last !== "" ? last : fallback
+  }
+
+  // Success is only reported for a run that exited 0, which includes seeing
+  // the change saved at the checked path.
   function replaceFinished() {
     root.replacing = false
     var code = replaceProc.exitCode
     if (code === 0) {
       root.builtinOnBar = false
       root.errorText = ""
-    } else if (code === 3) {
-      root.errorText = ""
-    } else if (code === 2) {
-      root.errorText = "shell.json has no bar layout"
-    } else if (code === 4) {
-      root.errorText = "Could not read shell.json"
-    } else if (code === 6) {
-      root.errorText = "Could not confirm the change in shell.json"
-    } else if (code === 7 || code === 8) {
-      root.errorText = "Another save is in progress, try again"
-    } else if (code === 11) {
-      root.errorText = "shell.json now points elsewhere, try again"
-    } else if (code === 12) {
-      root.errorText = "shell.json's folder or path has a symlink or ACL that Omarchy's writer would not respect; edit it manually"
-    } else if (code === 10) {
-      root.errorText = "Could not keep shell.json's permissions, nothing changed"
-    } else if (code === 9) {
-      root.errorText = "shell.json changed meanwhile, try again"
     } else {
-      root.errorText = "Could not save shell.json"
+      root.errorText = root.saveError(code, replaceErr.text, "Could not replace the built-in workspaces")
     }
     root.flush()
   }
@@ -433,8 +434,8 @@ Panel {
     root.pending = queued
     writeProc.key = key
     writeProc.value = value
-    writeProc.command = ["bash", "-c", root.setScript, "hoverview-set", root.lockPath, root.shellConfigPath,
-      "omarchy", "bar", "set", root.pluginId, key, JSON.stringify(value), "--json"]
+    writeProc.command = ["bash", "-c", root.writeScript, "hoverview-write", root.lockPath, root.shellConfigPath,
+      root.pluginId, "set", key, JSON.stringify(value)]
     root.writeGen++
     writeProc.exitCode = -1
     writeProc.running = true
@@ -463,17 +464,8 @@ Panel {
   }
 
   function writeFinished() {
-    if (writeProc.exitCode === 0) {
-      root.errorText = ""
-    } else if (writeProc.exitCode === 7 || writeProc.exitCode === 8) {
-      root.errorText = "Another save is in progress, try again"
-    } else if (writeProc.exitCode === 12) {
-      root.errorText = "shell.json's folder or path has a symlink or ACL that Omarchy's writer would not respect; edit it manually"
-    } else {
-      var lines = String(writeErr.text || "").trim().split("\n")
-      var last = lines[lines.length - 1].trim()
-      root.errorText = last !== "" ? last : "Could not save " + writeProc.key
-    }
+    root.errorText = writeProc.exitCode === 0 ? ""
+      : root.saveError(writeProc.exitCode, writeErr.text, "Could not save " + writeProc.key)
     root.flush()
   }
 

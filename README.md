@@ -184,8 +184,10 @@ There are no other dependencies. The widget reads window data with
 `~/.local/state/omarchy/current/theme/colors.toml`. It also reads
 `~/.local/state/omarchy/monitor-workspaces` (monitor to block) and runs
 `omarchy-hyprland-workspace-layout-current` for each shown workspace. The only configuration
-it changes is its own `shell.json` entry, through `omarchy bar set`, when you
-use the settings panel.
+it changes is the bar layout in `shell.json`, always through the shell's own
+commands and only from the settings panel: its own entry with `omarchy bar set`,
+and, when you press **Replace them**, `omarchy plugin enable` and
+`omarchy plugin disable omarchy.workspaces`.
 
 ## Remove
 
