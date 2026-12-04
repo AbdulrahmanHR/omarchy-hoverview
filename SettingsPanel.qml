@@ -232,11 +232,6 @@ Panel {
     printErrors: false
     atomicWrites: true
     blockLoading: true
-    onSaved: root.finishReplacement()
-    onSaveFailed: function(error) {
-      root.replacing = false
-      root.errorText = "Could not save shell.json"
-    }
     onFileChanged: {
       reload()
       root.refresh()
@@ -250,99 +245,69 @@ Panel {
   // shell.json itself: Hoverview takes the built-in's place, keeping its own
   // settings, and the built-in leaves every section. The shell reloads the
   // file on save. Only ever run from the button, never on its own.
+  //
+  // The whole read, edit, write and read-back happens inside one short
+  // `jq` run (the way omarchy's own shell-config helpers edit this file), so
+  // it always works on what is on disk at that moment, never on a FileView's
+  // cached copy, and only the bar layout changes. Paths and ids are passed
+  // as argv. Exit codes: 2 no bar layout, 3 nothing to replace, 4 could not
+  // read or parse, 5 could not write, 6 the saved file failed the check.
+  readonly property string replaceScript: [
+    // Resolve a symlinked shell.json so the rename replaces its target, not the link
+    'f=$(readlink -f -- "$1") || exit 4; id=$2',
+    'def_='  + "'" + 'def eid: if type=="string" then . elif type=="object" then ((.id // "") | tostring) else "" end;' + "'",
+    '[ -f "$f" ] && jq -e . "$f" >/dev/null 2>&1 || exit 4',
+    'jq -e "$def_"\'(.bar.layout | type) == "object"\' "$f" >/dev/null || exit 2',
+    'jq -e --arg id "$id" "$def_"\'any(.bar.layout[]; type == "array" and any(.[]; eid == "omarchy.workspaces"))\' "$f" >/dev/null || exit 3',
+    'tmp=$(mktemp "$f.XXXXXX") || exit 5',
+    'trap \'rm -f "$tmp"\' EXIT',
+    'jq --arg id "$id" "$def_"\'' +
+      '(first(.bar.layout[] | arrays | .[] | select(eid == $id)) // {id: $id}) as $own' +
+      ' | .bar.layout |= map_values(if type == "array" then map(select(eid != $id)) else . end)' +
+      ' | [.bar.layout | to_entries[] | select(.value | type == "array") | .key as $k' +
+      ' | .value | to_entries[] | select(.value | eid == "omarchy.workspaces") | ["bar", "layout", $k, .key]] as $ws' +
+      ' | setpath($ws[0]; $own) | delpaths($ws[1:])\' "$f" >"$tmp" || exit 5',
+    'chmod --reference="$f" "$tmp" 2>/dev/null',
+    'mv -f "$tmp" "$f" || exit 5',
+    'jq -e --arg id "$id" "$def_"\'[.bar.layout[] | arrays | .[] | eid] as $ids | ($ids | index("omarchy.workspaces")) == null and ($ids | map(select(. == $id)) | length) == 1\' "$f" >/dev/null || exit 6'
+  ].join("\n")
+
   function replaceBuiltin() {
-    if (root.replacing) return
-    // Always start from what is on disk right now, never a cached copy, so a
-    // change made elsewhere since the card opened is kept.
-    shellConfigFile.reload()
-    var config = null
-    try {
-      config = JSON.parse(String(shellConfigFile.text() || ""))
-    } catch (e) {
-      root.errorText = "Could not read shell.json"
-      return
-    }
-    var result = root.applyReplacement(config)
-    if (result === "nolayout") {
-      root.errorText = "shell.json has no bar layout"
-      return
-    }
-    if (result === "none") {
-      root.refresh()
-      return
-    }
+    if (root.replacing || replaceProc.running) return
     root.replacing = true
     root.errorText = ""
-    shellConfigFile.setText(JSON.stringify(config, null, 2) + "\n")
+    replaceProc.exitCode = -1
+    replaceProc.command = ["bash", "-c", root.replaceScript, "hoverview-replace", root.shellConfigPath, root.pluginId]
+    replaceProc.running = true
   }
 
-  // Edits only the bar layout of `config` in place. Returns "nolayout",
-  // "none" (no built-in workspaces to replace) or "ok".
-  function applyReplacement(config) {
-    var layout = config && config.bar ? config.bar.layout : null
-    if (!layout || typeof layout !== "object") return "nolayout"
-
-    var own = null
-    var section
-    for (section in layout) {
-      if (!Array.isArray(layout[section])) continue
-      layout[section] = layout[section].filter(function(entry) {
-        if (root.entryId(entry) !== root.pluginId) return true
-        if (own === null) own = entry
-        return false
-      })
+  Process {
+    id: replaceProc
+    property int exitCode: -1
+    onExited: function(exitCode) { replaceProc.exitCode = exitCode }
+    onRunningChanged: {
+      if (!running) Qt.callLater(root.replaceFinished)
     }
-    if (own === null) own = { id: root.pluginId }
-
-    var placed = false
-    for (section in layout) {
-      if (!Array.isArray(layout[section])) continue
-      var next = []
-      for (var i = 0; i < layout[section].length; i++) {
-        var entry = layout[section][i]
-        if (root.entryId(entry) !== "omarchy.workspaces") next.push(entry)
-        else if (!placed) {
-          next.push(own)
-          placed = true
-        }
-      }
-      layout[section] = next
-    }
-    return placed ? "ok" : "none"
   }
 
-  // True when the saved config has Hoverview on the bar and no built-in
-  // workspaces left.
-  function replacementSaved(config) {
-    var layout = config && config.bar ? config.bar.layout : null
-    if (!layout || typeof layout !== "object") return false
-    var own = 0
-    for (var section in layout) {
-      if (!Array.isArray(layout[section])) continue
-      for (var i = 0; i < layout[section].length; i++) {
-        var id = root.entryId(layout[section][i])
-        if (id === "omarchy.workspaces") return false
-        if (id === root.pluginId) own++
-      }
-    }
-    return own === 1
-  }
-
-  // Reads the file back after a save and only then reports the outcome
-  function finishReplacement() {
+  // Success is only reported for a run that exited 0, which includes the
+  // read-back check of the saved file.
+  function replaceFinished() {
     root.replacing = false
-    shellConfigFile.reload()
-    var ok = false
-    try {
-      ok = root.replacementSaved(JSON.parse(String(shellConfigFile.text() || "")))
-    } catch (e) {
-      ok = false
-    }
-    if (ok) {
+    var code = replaceProc.exitCode
+    if (code === 0) {
       root.builtinOnBar = false
       root.errorText = ""
-    } else {
+    } else if (code === 3) {
+      root.errorText = ""
+    } else if (code === 2) {
+      root.errorText = "shell.json has no bar layout"
+    } else if (code === 4) {
+      root.errorText = "Could not read shell.json"
+    } else if (code === 6) {
       root.errorText = "Could not confirm the change in shell.json"
+    } else {
+      root.errorText = "Could not save shell.json"
     }
     root.refresh()
   }
