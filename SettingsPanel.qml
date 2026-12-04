@@ -27,6 +27,7 @@ Panel {
   property bool inBar: true
   // Omarchy's own workspaces widget, which Hoverview replaces, is on the bar
   property bool builtinOnBar: false
+  property bool replacing: false
   property bool readQueued: false
   // Bumped per write; a read that began before a write is stale
   property int writeGen: 0
@@ -231,6 +232,11 @@ Panel {
     printErrors: false
     atomicWrites: true
     blockLoading: true
+    onSaved: root.finishReplacement()
+    onSaveFailed: function(error) {
+      root.replacing = false
+      root.errorText = "Could not save shell.json"
+    }
     onFileChanged: {
       reload()
       root.refresh()
@@ -245,6 +251,10 @@ Panel {
   // settings, and the built-in leaves every section. The shell reloads the
   // file on save. Only ever run from the button, never on its own.
   function replaceBuiltin() {
+    if (root.replacing) return
+    // Always start from what is on disk right now, never a cached copy, so a
+    // change made elsewhere since the card opened is kept.
+    shellConfigFile.reload()
     var config = null
     try {
       config = JSON.parse(String(shellConfigFile.text() || ""))
@@ -252,11 +262,25 @@ Panel {
       root.errorText = "Could not read shell.json"
       return
     }
-    var layout = config && config.bar ? config.bar.layout : null
-    if (!layout || typeof layout !== "object") {
+    var result = root.applyReplacement(config)
+    if (result === "nolayout") {
       root.errorText = "shell.json has no bar layout"
       return
     }
+    if (result === "none") {
+      root.refresh()
+      return
+    }
+    root.replacing = true
+    root.errorText = ""
+    shellConfigFile.setText(JSON.stringify(config, null, 2) + "\n")
+  }
+
+  // Edits only the bar layout of `config` in place. Returns "nolayout",
+  // "none" (no built-in workspaces to replace) or "ok".
+  function applyReplacement(config) {
+    var layout = config && config.bar ? config.bar.layout : null
+    if (!layout || typeof layout !== "object") return "nolayout"
 
     var own = null
     var section
@@ -284,11 +308,43 @@ Panel {
       }
       layout[section] = next
     }
-    if (!placed) return
+    return placed ? "ok" : "none"
+  }
 
-    shellConfigFile.setText(JSON.stringify(config, null, 2) + "\n")
-    root.builtinOnBar = false
-    root.errorText = ""
+  // True when the saved config has Hoverview on the bar and no built-in
+  // workspaces left.
+  function replacementSaved(config) {
+    var layout = config && config.bar ? config.bar.layout : null
+    if (!layout || typeof layout !== "object") return false
+    var own = 0
+    for (var section in layout) {
+      if (!Array.isArray(layout[section])) continue
+      for (var i = 0; i < layout[section].length; i++) {
+        var id = root.entryId(layout[section][i])
+        if (id === "omarchy.workspaces") return false
+        if (id === root.pluginId) own++
+      }
+    }
+    return own === 1
+  }
+
+  // Reads the file back after a save and only then reports the outcome
+  function finishReplacement() {
+    root.replacing = false
+    shellConfigFile.reload()
+    var ok = false
+    try {
+      ok = root.replacementSaved(JSON.parse(String(shellConfigFile.text() || "")))
+    } catch (e) {
+      ok = false
+    }
+    if (ok) {
+      root.builtinOnBar = false
+      root.errorText = ""
+    } else {
+      root.errorText = "Could not confirm the change in shell.json"
+    }
+    root.refresh()
   }
 
   // ---------------------------------------------------------------- writing
@@ -327,6 +383,7 @@ Panel {
     writeProc.value = value
     writeProc.command = ["omarchy", "bar", "set", root.pluginId, key, JSON.stringify(value), "--json"]
     root.writeGen++
+    writeProc.exitCode = -1
     writeProc.running = true
   }
 
