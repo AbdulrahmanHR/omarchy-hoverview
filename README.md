@@ -182,9 +182,10 @@ look at them and remove them yourself.
 Every file the saver reads (settings.json, the staged file, the previous
 copies) is opened without following links, must be a regular file, and is
 read at most 1 MiB; a larger one is refused with "settings.json is larger
-than 1 MiB" and left alone. (The real file is a few hundred bytes. The shell
-itself, not the saver, reads `settings.json` to show it, and that read has no
-size limit.)
+than 1 MiB" and left alone. (The real file is a few hundred bytes.) The shell
+reads `settings.json` to show it through the same kind of capped read (see
+"What it reads" below): at most 1 MiB, and a larger file is not shown; the
+last settings that were read stay in use.
 
 A file that does not exist yet is created with `RENAME_NOREPLACE`. If the
 system or the filesystem cannot do that exchange, nothing is written and the
@@ -263,6 +264,36 @@ Saving settings needs `python3` (3.8 or newer, with glibc 2.28+ for
 it writes is its own `~/.config/hoverview/settings.json`, from the settings
 panel (and once, to copy older settings out of `shell.json`). It reads
 `shell.json` through the shell and never changes it.
+
+### What it reads, and the limits
+
+Every command whose output Hoverview keeps, and every file it reads, goes
+through `bounded-run.sh` (with `bash`, `timeout` and `head`): the command runs
+under a time limit (TERM, then KILL a second later), at most the cap plus one
+byte of its output is ever read, and the output reaches the shell only if it
+is complete. A command that times out, writes more than the cap or fails
+leaves the previous state in place (the window list, the theme colors, the
+settings) instead of being partly parsed. Watched files are only watched by
+the shell; their content is read the same capped way.
+
+| Read | Cap | Time limit |
+| --- | --- | --- |
+| `hyprctl -j clients` (hover card, occupancy) | 2 MiB | 3 s |
+| `hyprctl binds -j` (shortcut conflict check) | 2 MiB | 3 s |
+| `hyprctl configerrors`, `hyprctl eval` (overview shortcut) | 64 KiB | 3 s |
+| `omarchy-shell shell listShellConfig` (`shell.json`) | 1 MiB | 5 s |
+| `omarchy-hyprland-workspace-layout-current` | 256 bytes | 5 s |
+| `~/.config/hoverview/settings.json` | 1 MiB | 3 s |
+| `theme/colors.toml` | 256 KiB | 3 s |
+| `monitor-workspaces` | 64 KiB | 3 s |
+| `save-settings.py` messages | 64 KiB | 30 s |
+
+A typical `hyprctl -j clients` answer is about 1 KiB per window, so 2 MiB is
+about 2000 windows. Window-list reads are merged: a hover or Hyprland event
+waits 40 ms for others, one read runs at a time, and requests made during it
+lead to one more read after it. Hyprland data the shell itself keeps
+(Quickshell's workspace and monitor lists) is read by Quickshell, not by
+Hoverview, and is not covered by these caps.
 
 ## Remove
 

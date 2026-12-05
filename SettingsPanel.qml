@@ -36,7 +36,6 @@ Panel {
     return ["python3", "-I", root.saveScript, root.settingsPath, JSON.stringify(seed), JSON.stringify(patch)]
   }
   readonly property string shellConfigPath: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
-  readonly property string themeDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
 
   // Current values with defaults filled in, coerced and clamped exactly like
   // BarWidget.qml. Edits land here first, then in `pending` until written.
@@ -216,12 +215,7 @@ Panel {
 
   // settings.json as an object, or null when it is missing or unreadable
   function ownSettings() {
-    try {
-      var parsed = JSON.parse(String(ownSettingsFile.text() || ""))
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
-    } catch (e) {
-      return null
-    }
+    return root.fileSettings
   }
 
   // Known keys of the shell.json entry, used to seed a missing settings.json
@@ -238,59 +232,88 @@ Panel {
   function recompute() {
     var merged = Object.assign({}, root.shellEntry || {}, root.ownSettings() || {})
     var next = root.normalize(merged)
+    for (var s in root.savedPatch) next[s] = root.savedPatch[s]
     if (writeProc.running) for (var w in writeProc.patch) next[w] = writeProc.patch[w]
     for (var key in root.pending) next[key] = root.pending[key]
     root.values = next
   }
 
   function refresh() {
-    ownSettingsFile.reload()
+    settingsFile.reload()
     root.recompute()
     if (readProc.running) {
       root.readQueued = true
       return
     }
     root.readQueued = false
-    readProc.running = true
+    readProc.start()
   }
 
-  Process {
+  // The shell's config (shell.json, about 4 KiB) through its IPC, read at most
+  // 1 MiB and 5 s. Only a complete answer is used; anything else keeps the
+  // last one.
+  BoundedRun {
     id: readProc
     command: ["omarchy-shell", "shell", "listShellConfig"]
-    stdout: StdioCollector {
-      id: readOut
-      waitForEnd: true
-      onStreamFinished: root.applyConfig(readOut.text)
-    }
-    onRunningChanged: {
-      if (!running && root.readQueued) Qt.callLater(root.refresh)
+    maxBytes: 1024 * 1024
+    timeoutSeconds: 5
+    onFinished: function(status, exitCode, text) {
+      if (status === "ok") root.applyConfig(text)
+      if (root.readQueued) Qt.callLater(root.refresh)
     }
   }
 
-  // Picks up changes made elsewhere (CLI, editor, another monitor's card)
-  FileView {
-    id: ownSettingsFile
+  // settings.json, read for this card and for BarWidget, at most 1 MiB (the
+  // same cap save-settings.py enforces) and 3 s, again on every change made
+  // elsewhere (CLI, editor, another monitor's card). A missing or unreadable
+  // file, or one that is not a JSON object, reads as null; an oversized or
+  // timed-out read keeps the last good object.
+  readonly property int settingsCap: 1024 * 1024
+  property var fileSettings: null
+  // Values of the last save, shown until a read that started after it lands
+  property var savedPatch: ({})
+  property int savedPatchRead: -1
+
+  function readSettingsText(text) {
+    var parsed = null
+    try {
+      parsed = JSON.parse(String(text || ""))
+    } catch (e) {
+      parsed = null
+    }
+    root.fileSettings = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
+  }
+
+  function settingsRead(status, text) {
+    if (status === "ok") root.readSettingsText(text)
+    else if (status === "failed") root.fileSettings = null
+    else console.warn("Hoverview: settings.json " + (status === "oversize" ? "is over 1 MiB" : "read " + status) + "; keeping the last settings")
+    if (settingsFile.reads > root.savedPatchRead) root.savedPatch = ({})
+    root.recompute()
+  }
+
+  // Sets the watch up again, for when the settings folder was only just created
+  function rewatchSettings() {
+    settingsFile.rewatch()
+  }
+
+  BoundedFile {
+    id: settingsFile
     path: root.settingsPath
-    watchChanges: true
-    printErrors: false
-    blockLoading: true
-    onFileChanged: {
-      reload()
-      root.recompute()
-    }
+    maxBytes: root.settingsCap
+    onLoaded: function(text) { root.settingsRead("ok", text) }
+    onFailed: function(status) { root.settingsRead(status, "") }
   }
 
-  // Only to see whether the built-in workspaces are still on the bar
+  // Only to see whether the built-in workspaces are still on the bar; the
+  // file itself is never read here (preload off, no text())
   FileView {
     id: shellConfigFile
     path: root.opened ? root.shellConfigPath : ""
+    preload: false
     watchChanges: true
     printErrors: false
-    blockLoading: true
-    onFileChanged: {
-      reload()
-      root.refresh()
-    }
+    onFileChanged: root.refresh()
   }
 
   // ------------------------------------------------- replacing the built-in
@@ -330,6 +353,8 @@ Panel {
     if (code === 10) return "Could not keep settings.json's permissions, nothing changed"
     if (code === 11) return "settings.json is a link; Hoverview won't write through it"
     if (code === 15) return "settings.json is larger than 1 MiB; Hoverview won't touch it"
+    if (code === 124) return "Saving settings timed out; check settings.json"
+    if (code === 125) return "The settings saver printed too much; check settings.json"
     if (code === 13) return "This system cannot swap files atomically, so nothing was saved"
     if (code === 14) return "The settings folder is not yours, nothing saved"
     var lines = String(stderrText || "").trim().split("\n")
@@ -368,8 +393,7 @@ Panel {
     root.pending = ({})
     writeProc.patch = patch
     writeProc.command = root.saveCommand(root.seedFrom(root.shellEntry), patch)
-    writeProc.exitCode = -1
-    writeProc.running = true
+    writeProc.start()
   }
 
   Timer {
@@ -379,25 +403,33 @@ Panel {
     onTriggered: root.flush()
   }
 
-  Process {
+  // save-settings.py's messages (stderr), capped at 64 KiB; the run is killed
+  // after 30 s. The script is built to survive being killed at any point.
+  readonly property int saveOutputCap: 64 * 1024
+  readonly property int saveTimeoutSeconds: 30
+
+  BoundedRun {
     id: writeProc
     property var patch: ({})
-    property int exitCode: 0
-    stderr: StdioCollector {
-      id: writeErr
-      waitForEnd: true
-    }
-    onExited: function(exitCode) { writeProc.exitCode = exitCode }
-    onRunningChanged: {
-      if (!running) Qt.callLater(root.writeFinished)
+    captureStderr: true
+    maxBytes: root.saveOutputCap
+    timeoutSeconds: root.saveTimeoutSeconds
+    onFinished: function(status, exitCode, text) {
+      var code = status === "timeout" ? 124 : status === "oversize" ? 125 : status === "stopped" ? -1 : exitCode
+      root.writeFinished(code, text)
     }
   }
 
-  function writeFinished() {
+  function writeFinished(code, stderrText) {
     // A saved change can still carry a note: a file left by an interrupted save was kept
-    root.errorText = writeProc.exitCode === 0 ? root.lastLine(writeErr.text) : root.saveError(writeProc.exitCode, writeErr.text)
+    root.errorText = code === 0 ? root.lastLine(stderrText) : root.saveError(code, stderrText)
+    // Shown until settings.json is read again, so the card doesn't flick back
+    if (code === 0) {
+      root.savedPatch = Object.assign({}, root.savedPatch, writeProc.patch)
+      root.savedPatchRead = settingsFile.reads
+    }
     // Also re-arms the watch if the folder was only just created
-    ownSettingsFile.reload()
+    settingsFile.rewatch()
     root.flush()
   }
 
@@ -441,24 +473,7 @@ Panel {
 
   // ------------------------------------------------------------ theme colors
 
-  FileView {
-    id: themeColorsFile
-    path: root.themeDir + "/theme/colors.toml"
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.themeText = text()
-    onLoadFailed: root.themeText = ""
-    onFileChanged: reload()
-  }
-
-  // Theme switches replace the theme directory, which drops the watch above
-  FileView {
-    path: root.themeDir + "/theme.name"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: themeColorsFile.reload()
-  }
-
+  // themeText (colors.toml) is read, capped, by BarWidget and passed in
   function themeColor(name) {
     var match = root.themeText.match(new RegExp("^\\s*" + name + "\\s*=\\s*[\"']?(#[0-9A-Fa-f]{6})", "m"))
     return match ? match[1] : ""
@@ -647,19 +662,21 @@ Panel {
     root.setValue("overviewShortcut", parts.join(" + "), true)
     root.checkMask = mask
     root.checkKey = name
-    if (!bindsProc.running) bindsProc.running = true
+    bindsProc.start()
   }
 
   property int checkMask: 0
   property string checkKey: ""
 
-  Process {
+  // Capped at 2 MiB (about 130 KiB with Omarchy's binds) and 3 s; an
+  // incomplete list is not checked at all.
+  BoundedRun {
     id: bindsProc
     command: ["hyprctl", "binds", "-j"]
-    stdout: StdioCollector {
-      id: bindsOut
-      waitForEnd: true
-      onStreamFinished: root.checkConflicts(bindsOut.text)
+    maxBytes: 2 * 1024 * 1024
+    timeoutSeconds: 3
+    onFinished: function(status, exitCode, text) {
+      if (status === "ok") root.checkConflicts(text)
     }
   }
 

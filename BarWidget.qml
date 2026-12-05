@@ -50,27 +50,9 @@ BarWidget {
     return s ? s[key] : undefined
   }
 
-  // settings.json as an object, null while it is missing or unreadable
-  property var ownSettings: null
-
-  function readOwnSettings(text) {
-    try {
-      var parsed = JSON.parse(String(text || ""))
-      root.ownSettings = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
-    } catch (e) {
-      root.ownSettings = null
-    }
-  }
-
-  FileView {
-    id: ownSettingsFile
-    path: settingsPanel.settingsPath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.readOwnSettings(text())
-    onLoadFailed: root.ownSettings = null
-  }
+  // settings.json as an object, null while it is missing or unreadable. The
+  // settings card reads it (capped, see SettingsPanel.qml) for both.
+  readonly property var ownSettings: settingsPanel.fileSettings
 
   // One-time migration, run once per start: creates the settings folder (a
   // watch on a file in a folder that does not exist yet never fires) and, if
@@ -82,7 +64,7 @@ BarWidget {
     if (root.settingsPrepared || prepareProc.running) return
     root.settingsPrepared = true
     prepareProc.command = settingsPanel.saveCommand(settingsPanel.seedFrom(root.settings), {})
-    prepareProc.running = true
+    prepareProc.start()
   }
 
   // The shell injects `settings` just after the widget is created
@@ -95,11 +77,14 @@ BarWidget {
 
   onSettingsChanged: if (!root.settingsPrepared) prepareTimer.restart()
 
-  Process {
+  // Seeding runs save-settings.py; the settings folder may only exist after
+  // it, so the settings watch is set up again (and the file read) afterwards.
+  BoundedRun {
     id: prepareProc
-    onRunningChanged: {
-      if (!running) ownSettingsFile.reload()
-    }
+    captureStderr: true
+    maxBytes: settingsPanel.saveOutputCap
+    timeoutSeconds: settingsPanel.saveTimeoutSeconds
+    onFinished: settingsPanel.rewatchSettings()
   }
 
   function settingBool(key, fallback) {
@@ -192,13 +177,13 @@ BarWidget {
     root.blocks = next
   }
 
-  FileView {
+  // Read at most 64 KiB (a few lines in practice); a missing file means no
+  // blocks yet, and an oversized or timed-out read keeps the last good map.
+  BoundedFile {
     path: root.stateHome + "/omarchy/monitor-workspaces"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.readBlocks(text())
-    onLoadFailed: root.readBlocks("")
+    maxBytes: 64 * 1024
+    onLoaded: function(text) { root.readBlocks(text) }
+    onFailed: function(status) { if (status === "failed") root.readBlocks("") }
   }
 
   function blockOf(id) {
@@ -348,7 +333,7 @@ BarWidget {
       root.modeProcWorkspace = id
       root.modeProcGeneration = root.modeGeneration
       modeProc.command = ["omarchy-hyprland-workspace-layout-current", String(id)]
-      modeProc.running = true
+      modeProc.start()
       return
     }
   }
@@ -361,19 +346,20 @@ BarWidget {
     root.queueModeReads()
   }
 
-  Process {
+  // The answer is one word, so 256 bytes is plenty
+  BoundedRun {
     id: modeProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var mode = text.trim()
-        // A read that started before a refresh may predate the change
-        if (!mode || root.modeProcGeneration !== root.modeGeneration) return
+    maxBytes: 256
+    timeoutSeconds: 5
+    onFinished: function(status, exitCode, text) {
+      var mode = status === "ok" ? text.trim() : ""
+      // A read that started before a refresh may predate the change
+      if (mode && root.modeProcGeneration === root.modeGeneration) {
         root.modeCache[root.modeProcWorkspace] = mode
         root.modeRevision++
       }
+      Qt.callLater(root.pumpModes)
     }
-    // Deferred: the process still reports running while it signals exit
-    onRunningChanged: if (!running) Qt.callLater(root.pumpModes)
   }
 
   // The layout commands act on the focused workspace, so a click on another
@@ -415,15 +401,14 @@ BarWidget {
   }
 
   // When the built-in widget owns the IPC target, the layout toggle still
-  // rewrites its notification state on every change, so watch that too.
+  // rewrites its notification state on every change, so watch that too. Only
+  // the change matters: the file is never read (preload off, no text()).
   FileView {
     path: root.stateHome + "/omarchy/workspace-layout-notification"
+    preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: {
-      reload()
-      Qt.callLater(root.refreshModes)
-    }
+    onFileChanged: Qt.callLater(root.refreshModes)
   }
 
   // ------------------------------------------------------- wheel scrolling
@@ -449,38 +434,22 @@ BarWidget {
     root.focusWorkspace(target)
   }
 
-  Process {
-    id: clientsProc
-    command: ["hyprctl", "-j", "clients"]
-    stdout: StdioCollector {
-      id: clientsCollector
-      waitForEnd: true
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(clientsCollector.text)
-          var m = {}
-          for (var i = 0; i < data.length; i++) {
-            m[root.formatAddress(data[i].address)] = data[i]
-          }
-          root.clientsByAddr = m
-        } catch (e) {}
+  // Capped at 2 MiB and 3 s, debounced, one run at a time (see HyprClients.qml).
+  // Only a complete answer replaces the list; anything else keeps the last one.
+  HyprClients {
+    id: clientsFeed
+    onUpdated: function(clients) {
+      var m = {}
+      for (var i = 0; i < clients.length; i++) {
+        var c = clients[i]
+        if (c && typeof c === "object") m[root.formatAddress(c.address)] = c
       }
-    }
-
-    // A refresh requested while the previous one ran is replayed afterwards
-    onRunningChanged: {
-      if (!running && root.clientsRefreshPending) {
-        root.clientsRefreshPending = false
-        Qt.callLater(root.refreshClients)
-      }
+      root.clientsByAddr = m
     }
   }
 
-  property bool clientsRefreshPending: false
-
   function refreshClients() {
-    if (clientsProc.running) root.clientsRefreshPending = true
-    else clientsProc.running = true
+    clientsFeed.refresh()
   }
 
   // Workspace ids that hold at least one window, from live `hyprctl clients`
@@ -517,11 +486,11 @@ BarWidget {
     root.destroying = true
     bindTimer.stop()
     root.bindPending = false
-    if (bindCheck.running) bindCheck.running = false
+    bindCheck.stop()
     var cleanupOwners = []
     if (root.registeredBind && root.activeBindOwnerId !== "") cleanupOwners.push(root.activeBindOwnerId)
     if ((root.bindInFlight || bindEval.running) && root.pendingBindOwnerId !== "") cleanupOwners.push(root.pendingBindOwnerId)
-    if (bindEval.running) bindEval.running = false
+    bindEval.stop()
     root.bindGen++
     if (root.isPeeking && root.originalWorkspaceId !== -1) {
       Quickshell.execDetached(["hyprctl", "dispatch", root.focusWorkspaceCommand(root.originalWorkspaceId)])
@@ -609,25 +578,32 @@ BarWidget {
     root.selectedRow = -1
   }
 
-  property FileView themeColorsFile: FileView {
+  // The theme's colors.toml, shared with the settings card. Read at most
+  // 256 KiB (about 1.5 KiB in practice); a missing file means no theme colors,
+  // and an oversized or timed-out read keeps the last good text.
+  property string themeText: ""
+
+  property BoundedFile themeColorsFile: BoundedFile {
     id: themeColorsFile
     path: Quickshell.env("HOME") + "/.local/state/omarchy/current/theme/colors.toml"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
+    maxBytes: 256 * 1024
+    onLoaded: function(text) { root.themeText = text }
+    onFailed: function(status) { if (status === "failed") root.themeText = "" }
   }
 
   // Theme switches replace the theme directory, which drops the watch above.
-  // theme.name is rewritten in place right after the swap, so reload on that.
+  // theme.name is rewritten in place right after the swap, so read colors.toml
+  // again on that. theme.name itself is never read.
   property FileView themeNameFile: FileView {
     path: Quickshell.env("HOME") + "/.local/state/omarchy/current/theme.name"
+    preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: themeColorsFile.reload()
+    onFileChanged: themeColorsFile.rewatch()
   }
 
   function getThemeColor(name, fallback) {
-    var txt = themeColorsFile.text()
+    var txt = root.themeText
     if (!txt) return fallback
     var match = txt.match(new RegExp("^\\s*" + name + "\\s*=\\s*[\"']?(#[0-9A-Fa-f]{6})", "m"))
     return match ? match[1] : fallback
@@ -740,7 +716,6 @@ BarWidget {
   property bool destroying: false
   property string bindCombo: ""
   property string bindLuaText: ""
-  property int bindExit: 0
 
   // One bar per monitor means one instance per monitor; only the one on the
   // lowest-id monitor registers, so the eval isn't repeated per bar. The eval
@@ -764,11 +739,11 @@ BarWidget {
     if (!root.bindLeader) {
       bindTimer.stop()
       root.bindPending = false
-      if (bindCheck.running) bindCheck.running = false
+      bindCheck.stop()
       if (root.monitor !== null && root.QsWindow.window !== null) {
         var hadInFlight = root.bindInFlight || bindEval.running
         var staleOwner = root.pendingBindOwnerId
-        if (bindEval.running) bindEval.running = false
+        bindEval.stop()
         root.bindBusy = false
         root.bindInFlight = false
         root.registeredBind = false
@@ -824,17 +799,22 @@ BarWidget {
     return lines
   }
 
+  // Same bounds as bindCheck and bindEval below, in a detached shell: the
+  // error list is read capped (an oversized or timed-out one counts as
+  // errors), and the eval is killed after 3 s.
+  readonly property string boundedRunScript: decodeURIComponent(Qt.resolvedUrl("bounded-run.sh").toString().replace(/^file:\/\//, ""))
+
   function runHyprEvalDetached(tag, lua) {
     Quickshell.execDetached([
-      "sh", "-c",
-      'errs=$(hyprctl configerrors 2>/dev/null) && [ -z "$errs" ] && hyprctl eval "$1"',
-      tag, lua
+      "bash", "-c",
+      'errs=$(bash "$2" --stdout 65536 3 hyprctl configerrors) && [ -z "$errs" ] && bash "$2" --stdout 65536 3 hyprctl eval "$1" >/dev/null',
+      tag, lua, root.boundedRunScript
     ])
   }
 
   function registerBinds() {
     if (root.destroying || !root.bindLeader) return
-    if (root.bindBusy) {
+    if (root.bindBusy || bindCheck.running || bindEval.running) {
       root.bindPending = true
       return
     }
@@ -852,7 +832,7 @@ BarWidget {
     bindCheck.gen = gen
     bindCheck.ownerId = ownerId
     root.bindBusy = true
-    bindCheck.running = true
+    bindCheck.start()
   }
 
   function tombstoneOwnerDetached(ownerId) {
@@ -908,77 +888,87 @@ BarWidget {
     }
   }
 
+  // A run stopped by a leader change or teardown can still be on its way
+  // out when a new registration is asked for; that one waits for it.
+  function retryPendingBind() {
+    if (root.bindPending && !root.bindBusy && !root.destroying && root.bindLeader) {
+      root.bindPending = false
+      Qt.callLater(root.registerBinds)
+    }
+  }
+
   // An eval clears Hyprland's list of config errors, so never run one over a
-  // config that has some.
-  Process {
+  // config that has some. The list is read capped at 64 KiB and 3 s; a list
+  // over the cap counts as errors, a timeout or failure as a failed check.
+  BoundedRun {
     id: bindCheck
     property int gen: 0
     property string ownerId: ""
     command: ["hyprctl", "configerrors"]
-    stdout: StdioCollector {
-      id: bindCheckOut
-      waitForEnd: true
-    }
-    onExited: function(exitCode) { root.bindExit = exitCode }
-    onRunningChanged: {
-      if (running) return
+    maxBytes: 64 * 1024
+    timeoutSeconds: 3
+    onFinished: function(status, exitCode, text) {
       var gen = bindCheck.gen
       var ownerId = bindCheck.ownerId
-      Qt.callLater(function() {
-        if (root.destroying || !root.bindLeader || gen !== root.bindGen) {
-          if (gen === root.bindGen) {
-            root.pendingBindOwnerId = ""
-            root.bindBusy = false
-            root.bindPending = false
-          }
-          return
-        }
-        if (root.bindExit !== 0) {
+      if (root.destroying || !root.bindLeader || gen !== root.bindGen) {
+        if (gen === root.bindGen) {
           root.pendingBindOwnerId = ""
-          root.bindFinished("hyprctl configerrors failed")
-        } else if (String(bindCheckOut.text).trim() !== "") {
-          root.pendingBindOwnerId = ""
-          root.bindFinished("Hyprland config has errors; overview shortcut not registered")
+          root.bindBusy = false
+          root.bindPending = false
         } else {
-          bindEval.gen = gen
-          bindEval.ownerId = ownerId
-          root.bindInFlight = true
-          bindEval.command = ["hyprctl", "eval", root.bindLuaText]
-          bindEval.running = true
+          root.retryPendingBind()
         }
-      })
+        return
+      }
+      if (status === "oversize" || (status === "ok" && text.trim() !== "")) {
+        root.pendingBindOwnerId = ""
+        root.bindFinished("Hyprland config has errors; overview shortcut not registered")
+      } else if (status !== "ok") {
+        root.pendingBindOwnerId = ""
+        root.bindFinished("hyprctl configerrors " + (status === "timeout" ? "timed out" : "failed"))
+      } else {
+        bindEval.gen = gen
+        bindEval.ownerId = ownerId
+        root.bindInFlight = true
+        bindEval.command = ["hyprctl", "eval", root.bindLuaText]
+        bindEval.start()
+      }
     }
   }
 
-  Process {
+  // Its output is not used; it is still capped (64 KiB) and the eval is
+  // killed after 3 s. An eval that did not end cleanly may or may not have
+  // run, so whatever it registered under its owner id is switched off.
+  BoundedRun {
     id: bindEval
     property int gen: 0
     property string ownerId: ""
-    property int exitCode: 0
-    onExited: function(exitCode) { bindEval.exitCode = exitCode }
-    onRunningChanged: {
-      if (!running) {
-        var gen = bindEval.gen
-        var ownerId = bindEval.ownerId
-        Qt.callLater(function() {
-          if (root.destroying || !root.bindLeader || gen !== root.bindGen) {
-            if (gen === root.bindGen) {
-              root.bindInFlight = false
-              root.pendingBindOwnerId = ""
-              root.bindBusy = false
-              root.bindPending = false
-            }
-            return
-          }
+    maxBytes: 64 * 1024
+    timeoutSeconds: 3
+    onFinished: function(status, exitCode, text) {
+      var gen = bindEval.gen
+      var ownerId = bindEval.ownerId
+      if (root.destroying || !root.bindLeader || gen !== root.bindGen) {
+        if (gen === root.bindGen) {
           root.bindInFlight = false
           root.pendingBindOwnerId = ""
-          if (bindEval.exitCode === 0) {
-            root.registeredBind = root.bindCombo !== ""
-            root.activeBindOwnerId = root.bindCombo !== "" ? ownerId : ""
-          }
-          root.bindFinished(bindEval.exitCode === 0 ? "" : "Could not register the overview shortcut")
-        })
+          root.bindBusy = false
+          root.bindPending = false
+        } else {
+          root.retryPendingBind()
+        }
+        return
       }
+      root.bindInFlight = false
+      root.pendingBindOwnerId = ""
+      if (status === "ok") {
+        root.registeredBind = root.bindCombo !== ""
+        root.activeBindOwnerId = root.bindCombo !== "" ? ownerId : ""
+      } else {
+        root.unregisterBindsDetached([ownerId])
+      }
+      root.bindFinished(status === "ok" ? "" : status === "timeout"
+        ? "Registering the overview shortcut timed out" : "Could not register the overview shortcut")
     }
   }
 
@@ -1582,6 +1572,7 @@ BarWidget {
   SettingsPanel {
     id: settingsPanel
     bar: root.bar
+    themeText: root.themeText
     anchorItem: root.settingsAnchorButton || root
     bindError: root.bindError !== "" ? root.bindError : root.shortcutError
   }
