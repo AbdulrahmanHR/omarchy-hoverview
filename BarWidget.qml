@@ -5,6 +5,7 @@ import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -658,7 +659,7 @@ BarWidget {
 
   // Its own entry, else the legacy single color, else the theme palette by order
   function colorForMonitor(mon) {
-    if (!mon || mon.id <= 0) return Color.accent
+    if (!mon || mon.id <= 0) return Commons.Color.accent
     var own = root.monitorColors[mon.name]
     if (own) return own
     if (root.secondaryMonitorColor) return root.secondaryMonitorColor
@@ -681,7 +682,7 @@ BarWidget {
   // A bar on a monitor other than the first marks its shown workspace in the
   // second-screen color instead of the accent, so the screens tell apart
   readonly property bool onSecondScreen: root.colorSecondaryMonitor && root.monitor !== null && root.monitor.id > 0
-  readonly property color barAccent: root.onSecondScreen ? root.secondScreenColor : Color.accent
+  readonly property color barAccent: root.onSecondScreen ? root.secondScreenColor : Commons.Color.accent
 
   // The monitor a workspace lives on (this bar's when there is no workspace)
   function workspaceMonitor(ws) {
@@ -1305,7 +1306,7 @@ BarWidget {
   readonly property int remainingCount: Math.max(0, activeToplevels.length - root.maxListedWindows)
   readonly property bool isActiveFocused: Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === root.hoveredWorkspaceId
 
-  readonly property color currentAccentColor: root.colorSecondaryMonitor ? root.colorForMonitor(root.workspaceMonitor(root.activeWs)) : Color.accent
+  readonly property color currentAccentColor: root.colorSecondaryMonitor ? root.colorForMonitor(root.workspaceMonitor(root.activeWs)) : Commons.Color.accent
 
   // Only the shown tab of each group for the visual screen preview
   readonly property var visibleToplevels: {
@@ -1433,8 +1434,8 @@ BarWidget {
         // Every workspace keeps its number; a shape, when shown, sits behind it
         text: root.slotLabel(modelData)
         active: lit
-        activeColor: Color.background
-        foreground: bar ? bar.barForeground : Color.foreground
+        activeColor: Commons.Color.background
+        foreground: bar ? bar.barForeground : Commons.Color.foreground
         opacity: occupied || shown ? 1 : 0.5
         horizontalMargin: 6
         verticalPadding: 6
@@ -1645,7 +1646,7 @@ BarWidget {
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.body
           font.bold: true
-          color: Color.popups.text
+          color: Commons.Color.popups.text
         }
 
         Text {
@@ -1654,7 +1655,7 @@ BarWidget {
           text: "• " + (root.activeMonitor ? root.activeMonitor.name : "")
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.caption
-          color: Color.muted
+          color: Commons.Color.muted
         }
 
         Text {
@@ -1663,14 +1664,14 @@ BarWidget {
           text: "• " + root.modeGlyph(root.hoveredMode) + " " + root.modeName(root.hoveredMode)
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.caption
-          color: Color.muted
+          color: Commons.Color.muted
         }
 
         Item { Layout.fillWidth: true }
 
         Rectangle {
           radius: Style.space(4)
-          color: (root.isActiveFocused || root.isPeeking) ? root.currentAccentColor : Style.normalFillFor(Color.popups.text, root.currentAccentColor)
+          color: (root.isActiveFocused || root.isPeeking) ? root.currentAccentColor : Style.normalFillFor(Commons.Color.popups.text, root.currentAccentColor)
           implicitWidth: statusText.implicitWidth + Style.space(12)
           implicitHeight: statusText.implicitHeight + Style.space(6)
 
@@ -1681,7 +1682,7 @@ BarWidget {
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.caption
             font.bold: true
-            color: (root.isActiveFocused || root.isPeeking) ? Color.background : Color.popups.text
+            color: (root.isActiveFocused || root.isPeeking) ? Commons.Color.background : Commons.Color.popups.text
           }
         }
       }
@@ -1693,7 +1694,7 @@ BarWidget {
         height: root.previewHeight
         radius: Style.cornerRadius
         color: "#111218"
-        border.color: root.isPeeking ? root.currentAccentColor : Color.popups.border
+        border.color: root.isPeeking ? root.currentAccentColor : Commons.Color.popups.border
         border.width: root.isPeeking ? 2 : 1
         clip: true
 
@@ -1818,7 +1819,7 @@ BarWidget {
                       text: "\uDB82\uDCC6"
                       font.family: root.bar ? root.bar.fontFamily : Style.font.family
                       font.pixelSize: Style.space(8)
-                      color: Color.popups.text
+                      color: Commons.Color.popups.text
                     }
                   }
 
@@ -1827,7 +1828,7 @@ BarWidget {
                     anchors.verticalCenter: parent.verticalCenter
                     width: parent.width - Style.space(16)
                     text: modelData.title || ipc.class || ""
-                    color: Color.popups.text
+                    color: Commons.Color.popups.text
                     font.family: root.bar ? root.bar.fontFamily : Style.font.family
                     font.pixelSize: Style.font.caption * 0.85
                     font.bold: winItem.isLastFocused
@@ -1860,7 +1861,7 @@ BarWidget {
                   textFormat: Text.PlainText
                   anchors.horizontalCenter: parent.horizontalCenter
                   text: ipc.class ? (ipc.class.charAt(0).toUpperCase() + ipc.class.slice(1)) : ""
-                  color: Color.popups.text
+                  color: Commons.Color.popups.text
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: true
@@ -1891,7 +1892,7 @@ BarWidget {
             text: "\uDB80\uDDC4"
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.title * 1.3
-            color: Color.muted
+            color: Commons.Color.muted
           }
 
           Text {
@@ -1899,7 +1900,7 @@ BarWidget {
             text: "No windows open on this workspace"
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.caption
-            color: Color.muted
+            color: Commons.Color.muted
           }
         }
       }
@@ -1909,7 +1910,7 @@ BarWidget {
         visible: root.showWindowList
         width: parent.width
         height: 1
-        color: Color.popups.border
+        color: Commons.Color.popups.border
         opacity: 0.5
       }
 
@@ -1979,7 +1980,7 @@ BarWidget {
                   text: "\uDB82\uDCC6"
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Style.space(13)
-                  color: Color.muted
+                  color: Commons.Color.muted
                 }
               }
 
@@ -1995,7 +1996,7 @@ BarWidget {
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Style.font.body * 0.95
                   font.bold: listItem.isLastFocused
-                  color: listItem.isLastFocused ? root.currentAccentColor : Color.popups.text
+                  color: listItem.isLastFocused ? root.currentAccentColor : Commons.Color.popups.text
                   elide: Text.ElideRight
                 }
 
@@ -2005,7 +2006,7 @@ BarWidget {
                   text: appClass ? (appClass.charAt(0).toUpperCase() + appClass.slice(1)) : "Application"
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Style.font.caption * 0.85
-                  color: Color.muted
+                  color: Commons.Color.muted
                   elide: Text.ElideRight
                   visible: text.toLowerCase() !== winTitle.toLowerCase()
                 }
@@ -2030,7 +2031,7 @@ BarWidget {
           text: "+ " + root.remainingCount + " more windows"
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.caption
-          color: Color.muted
+          color: Commons.Color.muted
           horizontalAlignment: Text.AlignHCenter
           topPadding: Style.space(2)
         }
@@ -2041,7 +2042,7 @@ BarWidget {
           text: "Click to switch to this workspace"
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.caption
-          color: Color.muted
+          color: Commons.Color.muted
           horizontalAlignment: Text.AlignHCenter
           topPadding: Style.space(4)
           bottomPadding: Style.space(4)
@@ -2053,7 +2054,7 @@ BarWidget {
           text: "\u2190\u2192 workspace   \u2191\u2193 window   1-0 jump   Enter switch   Esc close"
           font.family: root.bar ? root.bar.fontFamily : Style.font.family
           font.pixelSize: Style.font.caption * 0.85
-          color: Color.muted
+          color: Commons.Color.muted
           horizontalAlignment: Text.AlignHCenter
           elide: Text.ElideRight
           topPadding: Style.space(2)

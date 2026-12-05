@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.abdulrahmanhr.hoverview",
   "name": "Hoverview",
-  "version": "1.2.21",
+  "version": "1.2.22",
   "author": "Abdulrahman Rahmouni",
   "license": "MIT",
   "description": "Per-monitor workspace numbers with layout shapes that show a live, to-scale layout of each workspace on hover, with the shown tab of every group, a window list, full-screen peek, a keyboard overview with its own editable shortcut, and a color per monitor.",

@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Hoverview settings card. It reads its own settings.json and the widget's
@@ -60,8 +61,8 @@ Panel {
 
   readonly property bool busy: writeProc.running || writeDebounce.running || Object.keys(root.pending).length > 0
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property real labelWidth: Style.space(112)
@@ -1215,7 +1216,7 @@ Panel {
         opened: root.confirmOpen
         message: "Reset every Hoverview setting to its default?"
         confirmText: "Reset"
-        background: Color.popups.background
+        background: Commons.Color.popups.background
         foreground: root.foreground
         fontFamily: root.fontFamily
         onCanceled: root.confirmOpen = false
@@ -1539,7 +1540,7 @@ Panel {
       horizontalAlignment: Text.AlignRight
       elide: Text.ElideMiddle
       text: root.recording ? "Recording\u2026" : (root.values.overviewShortcut !== "" ? root.values.overviewShortcut : "Off")
-      color: root.recording ? Color.accent : (root.values.overviewShortcut !== "" ? root.foreground : root.dim)
+      color: root.recording ? Commons.Color.accent : (root.values.overviewShortcut !== "" ? root.foreground : root.dim)
       font.family: root.fontFamily
       font.pixelSize: Style.font.body
       font.bold: true
@@ -1625,10 +1626,10 @@ Panel {
     implicitWidth: swatch.labeled ? swatchContent.implicitWidth + Style.space(18) : implicitHeight
     radius: Style.cornerRadius > 0 ? height / 2 : 0
     color: swatch.chosen
-      ? Style.selectedFillFor(root.foreground, Color.accent)
-      : (swatch.hot ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+      ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+      : (swatch.hot ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent")
     borderSpec: swatch.hot
-      ? Border.controlSpec("hover-cursor", root.foreground, Color.accent)
+      ? Border.controlSpec("hover-cursor", root.foreground, Commons.Color.accent)
       : (swatch.chosen ? Border.flat(root.foreground, Math.max(1, Style.space(2))) : Border.none())
 
     Row {
