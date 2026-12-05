@@ -101,6 +101,12 @@ so. Combinations Hyprland already binds run their action instead of being
 recorded, so pick a free one. The value is stored as `overviewShortcut` in
 Hyprland syntax, e.g. `SUPER + ALT + grave` or `SUPER + CTRL + code:21`.
 
+The shortcut is only registered while `hyprctl configerrors` reports none,
+because registering clears Hyprland's error list. Switching it off (turning
+the shortcut off, changing it, or removing the widget) always runs, even when
+the config has errors or the check fails, so a removed widget never leaves
+the key chord taken.
+
 If you would rather bind it yourself, turn the shortcut off and point your own
 bind at the same toggle, which keeps working:
 

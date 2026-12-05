@@ -15,7 +15,8 @@ step, not a check followed by a rename:
 
 * existing file: renameat2(RENAME_EXCHANGE) swaps the staged file and
   settings.json. The displaced file, now at the staged name, is then hashed.
-  If it is the file that was read (same inode, same sha256) the save is
+  If it is the file that was read (same inode, same sha256, and the same
+  owner, mode, xattrs and ACL the staged file copied from it) the save is
   committed and the displaced file becomes settings.json.previous (never
   unlinked at once: an editor may still be writing into that inode; the
   generation it replaces is deleted only if the kernel shows nothing has it
@@ -225,6 +226,12 @@ def kept_xattrs(fd):
         if n.startswith("user.") or n.startswith("system.posix_acl"):
             out[n] = os.getxattr(fd, n)
     return out
+
+
+def access_of(fd):
+    """Who may use the file: owner, group, mode and the kept xattrs (ACL)."""
+    st = os.fstat(fd)
+    return (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), kept_xattrs(fd))
 
 
 def copy_metadata(src, dst):
@@ -534,8 +541,9 @@ def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, dis
     return keep(hfd, private)
 
 
-def commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev):
-    """Swap the staged file in, then prove what was displaced was what we read."""
+def commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev, staged_access):
+    """Swap the staged file in, then prove what was displaced was what we read,
+    with the owner, mode and ACL the staged file copied from it."""
     staged_stat = os.fstat(fds[0])
     try:
         renameat2(hfd, stage, name, RENAME_EXCHANGE)
@@ -550,13 +558,20 @@ def commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev):
         dfd = os.open(stage, O_READ, dir_fd=hfd)
         try:
             displaced_stat, ddata = read_regular(dfd)
-            displaced_ok = same_file(displaced_stat, read_stat) and hashlib.sha256(ddata).hexdigest() == rev
             displaced_sha = hashlib.sha256(ddata).hexdigest()
+            same_content = same_file(displaced_stat, read_stat) and displaced_sha == rev
+            # A chmod or setfacl on the old file after staging would be undone
+            # by committing the stale copy, so that counts as a change too
+            access_changed = same_content and access_of(dfd) != staged_access
+            displaced_ok = same_content and not access_changed
         finally:
             os.close(dfd)
     except (OSError, Refuse):
         displaced_ok = False
         displaced_sha = None
+        access_changed = False
+    changed = "settings.json's permissions changed meanwhile, try again" if access_changed \
+        else "settings.json changed meanwhile, try again"
     if displaced_ok:
         # Never unlinked here: an editor may still be writing into this inode
         try:
@@ -575,8 +590,8 @@ def commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev):
     if ours:
         kept = undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha, fds)
         if kept:
-            raise Settled(9, "settings.json changed meanwhile, try again (the other version is kept as %s)" % kept)
-        raise Settled(9, "settings.json changed meanwhile, try again")
+            raise Settled(9, "%s (the other version is kept as %s)" % (changed, kept))
+        raise Settled(9, changed)
     # A third writer replaced our file in the meantime: leave theirs alone and
     # keep the file we displaced rather than deleting it
     private = claim(hfd, stage)
@@ -633,8 +648,10 @@ def save(settings_path, seed, patch):
         fds = [sfd]
         try:
             staged_stat = os.fstat(sfd)
+            staged_access = None
             if cur_fd is not None:
                 copy_metadata(cur_fd, sfd)
+                staged_access = access_of(sfd)
                 os.close(cur_fd)
                 cur_fd = None
             payload = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -652,7 +669,7 @@ def save(settings_path, seed, patch):
                 committed = True
             else:
                 try:
-                    commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev)
+                    commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev, staged_access)
                 except Settled:
                     # The staged name no longer holds anything we may delete blindly
                     stage = None

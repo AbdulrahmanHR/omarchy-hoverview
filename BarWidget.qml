@@ -799,16 +799,15 @@ BarWidget {
     return lines
   }
 
-  // Same bounds as bindCheck and bindEval below, in a detached shell: the
-  // error list is read capped (an oversized or timed-out one counts as
-  // errors), and the eval is killed after 3 s.
+  // Cleanup only (switching our own binds off, tombstoning an owner), so it
+  // runs even when the config has errors or the error check fails: only
+  // registering is gated on a clean config (bindCheck). The eval is capped
+  // like bindEval and killed after 3 s.
   readonly property string boundedRunScript: decodeURIComponent(Qt.resolvedUrl("bounded-run.sh").toString().replace(/^file:\/\//, ""))
 
   function runHyprEvalDetached(tag, lua) {
     Quickshell.execDetached([
-      "bash", "-c",
-      'errs=$(bash "$2" --stdout 65536 3 hyprctl configerrors) && [ -z "$errs" ] && bash "$2" --stdout 65536 3 hyprctl eval "$1" >/dev/null',
-      tag, lua, root.boundedRunScript
+      "bash", root.boundedRunScript, "--stdout", "65536", "3", "hyprctl", "eval", lua
     ])
   }
 
@@ -897,9 +896,11 @@ BarWidget {
     }
   }
 
-  // An eval clears Hyprland's list of config errors, so never run one over a
-  // config that has some. The list is read capped at 64 KiB and 3 s; a list
-  // over the cap counts as errors, a timeout or failure as a failed check.
+  // An eval clears Hyprland's list of config errors, so a shortcut is never
+  // registered over a config that has some. The list is read capped at
+  // 64 KiB and 3 s; a list over the cap counts as errors, a timeout or failure
+  // as a failed check. Turning the shortcut off (an empty combo) only switches
+  // our own binds off, so it goes ahead whatever the check says.
   BoundedRun {
     id: bindCheck
     property int gen: 0
@@ -920,10 +921,11 @@ BarWidget {
         }
         return
       }
-      if (status === "oversize" || (status === "ok" && text.trim() !== "")) {
+      var removing = root.bindCombo === ""
+      if (!removing && (status === "oversize" || (status === "ok" && text.trim() !== ""))) {
         root.pendingBindOwnerId = ""
         root.bindFinished("Hyprland config has errors; overview shortcut not registered")
-      } else if (status !== "ok") {
+      } else if (!removing && status !== "ok") {
         root.pendingBindOwnerId = ""
         root.bindFinished("hyprctl configerrors " + (status === "timeout" ? "timed out" : "failed"))
       } else {
