@@ -18,6 +18,9 @@ step, not a check followed by a rename:
   If it is the file that was read (same inode, same sha256) the save is
   committed and the displaced file deleted. Otherwise the swap is undone and
   the save refused, so a file written by someone else is never lost.
+* leftovers: a crash can leave the staged name holding the only copy of a
+  concurrent save, so the next run never deletes such a file. It renames it
+  to settings.json.recovered-<time> (no clobbering) and reports it.
 * absent file: renameat2(RENAME_NOREPLACE) creates it, failing if anything
   appeared meanwhile.
 
@@ -259,11 +262,11 @@ def claim(hfd, name):
     return private
 
 
-def keep(hfd, private):
+def keep(hfd, private, label="displaced"):
     """Give a claimed file a lasting name, never replacing anything."""
     stamp = int(time.time())
     for i in range(1000):
-        target = "settings.json.displaced-%d%s" % (stamp, "" if i == 0 else "-%d" % i)
+        target = "settings.json.%s-%d%s" % (label, stamp, "" if i == 0 else "-%d" % i)
         try:
             os.link(private, target, src_dir_fd=hfd, dst_dir_fd=hfd, follow_symlinks=False)
         except FileExistsError:
@@ -310,22 +313,29 @@ def discard(hfd, name, expect, sha=None):
     return keep(hfd, private)
 
 
-def clean_stale(hfd):
-    """Staged files of crashed saves; safe to drop since we hold the lock.
-    Only a plain file of ours is touched, and only the file that was looked at."""
-    for entry in os.listdir(hfd):
-        if not entry.startswith(STAGE_PREFIX):
+RECOVERED = []
+
+
+def recover_leftovers(hfd):
+    """Keep, never delete, the staged files an interrupted save left behind.
+
+    After a crash between the exchange and its check, the staged name can hold
+    the only copy of a concurrent writer's save, and nothing on disk says which
+    version it is. So every leftover is renamed (no clobbering) to
+    settings.json.recovered-<time> and reported; the user decides. Only plain
+    files of ours are touched; links, folders and FIFOs are left where they are."""
+    for entry in sorted(os.listdir(hfd)):
+        if not entry.startswith((STAGE_PREFIX, CLAIM_PREFIX)):
             continue
         try:
-            fd = os.open(entry, O_READ, dir_fd=hfd)
+            st = os.stat(entry, dir_fd=hfd, follow_symlinks=False)
         except OSError:
             continue
-        try:
-            st = os.fstat(fd)
-        finally:
-            os.close(fd)
-        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
-            discard(hfd, entry, st)
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()):
+            continue
+        private = claim(hfd, entry)
+        if private is not None:
+            RECOVERED.append(keep(hfd, private, "recovered"))
 
 
 def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha):
@@ -422,7 +432,7 @@ def save(settings_path, seed, patch):
     staged_sha = None
     committed = False
     try:
-        clean_stale(hfd)
+        recover_leftovers(hfd)
         try:
             lst = os.stat(name, dir_fd=hfd, follow_symlinks=False)
         except FileNotFoundError:
@@ -516,15 +526,19 @@ def main(argv):
     except ValueError:
         sys.stderr.write("Bad settings patch\n")
         return 5
+    code = 0
     try:
         save(argv[1], seed, patch)
     except Refuse as e:
         sys.stderr.write(e.message + "\n")
-        return e.code
+        code = e.code
     except OSError as e:
         sys.stderr.write("Could not save settings.json (%s)\n" % os.strerror(e.errno or 0))
-        return 5
-    return 0
+        code = 5
+    if RECOVERED:
+        sys.stderr.write("Kept a file left by an interrupted save as %s in %s\n"
+                         % (", ".join(RECOVERED), os.path.dirname(argv[1])))
+    return code
 
 
 if __name__ == "__main__":

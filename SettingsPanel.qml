@@ -315,6 +315,11 @@ Panel {
     onTriggered: root.copied = false
   }
 
+  function lastLine(text) {
+    var lines = String(text || "").trim().split("\n")
+    return lines[lines.length - 1].trim()
+  }
+
   // Message for a failed save-settings.py run
   function saveError(code, stderrText) {
     if (code === 4) return "settings.json is not valid JSON; fix or delete " + root.settingsPath
@@ -388,7 +393,8 @@ Panel {
   }
 
   function writeFinished() {
-    root.errorText = writeProc.exitCode === 0 ? "" : root.saveError(writeProc.exitCode, writeErr.text)
+    // A saved change can still carry a note: a file left by an interrupted save was kept
+    root.errorText = writeProc.exitCode === 0 ? root.lastLine(writeErr.text) : root.saveError(writeProc.exitCode, writeErr.text)
     // Also re-arms the watch if the folder was only just created
     ownSettingsFile.reload()
     root.flush()

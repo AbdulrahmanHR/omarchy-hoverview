@@ -158,7 +158,13 @@ panel says "settings.json changed meanwhile, try again". Hoverview deletes a
 file only after checking it is exactly the one it expects (inode and hash),
 by first renaming it to a private name; anything unexpected, such as a file
 another writer saved during the undo, is kept as
-`settings.json.displaced-<time>` next to `settings.json`. A file that does
+`settings.json.displaced-<time>` next to `settings.json`. If a save is
+interrupted (the process is killed between the swap and its check), the
+staged file it leaves can hold the only copy of a concurrent save, so the
+next save never deletes it: it is renamed to
+`settings.json.recovered-<time>` and the panel says so. Hoverview never
+deletes any `settings.json.displaced-*` or `settings.json.recovered-*` file;
+look at them and remove them yourself. A file that does
 not exist yet is created with `RENAME_NOREPLACE`. If the system or the
 filesystem cannot do that exchange, nothing is written and the panel says so.
 Left uncovered: an editor that kept the old file open and writes into it in
