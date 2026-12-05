@@ -154,7 +154,11 @@ the same owner, mode, xattrs and ACL, flushed, then swapped in with
 `renameat2(RENAME_EXCHANGE)`. The file it displaced is checked to be exactly
 the one that was read (same inode, same hash). If it is not, because an
 editor saved meanwhile, the swap is undone, your change is kept and the
-panel says "settings.json changed meanwhile, try again". A file that does
+panel says "settings.json changed meanwhile, try again". Hoverview deletes a
+file only after checking it is exactly the one it expects (inode and hash),
+by first renaming it to a private name; anything unexpected, such as a file
+another writer saved during the undo, is kept as
+`settings.json.displaced-<time>` next to `settings.json`. A file that does
 not exist yet is created with `RENAME_NOREPLACE`. If the system or the
 filesystem cannot do that exchange, nothing is written and the panel says so.
 Left uncovered: an editor that kept the old file open and writes into it in

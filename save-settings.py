@@ -46,6 +46,7 @@ import time
 RENAME_NOREPLACE = 1
 RENAME_EXCHANGE = 2
 STAGE_PREFIX = ".hv-stage-"
+CLAIM_PREFIX = ".hv-claim-"
 LOCK_WAIT_SECONDS = 10
 
 O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -57,6 +58,10 @@ class Refuse(Exception):
         Exception.__init__(self, message)
         self.code = code
         self.message = message
+
+
+class Settled(Refuse):
+    """A refusal raised after the swap, with the staged name already dealt with."""
 
 
 def open_dir(path, dir_fd=None):
@@ -237,6 +242,39 @@ def write_all(fd, data):
     os.fsync(fd)
 
 
+def same_file(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def claim(hfd, name):
+    """Rename `name` to a private name nobody else knows, or None if gone.
+
+    Every destructive step below acts on a claimed name, never on a name
+    another writer may swap under us between a check and the unlink."""
+    private = CLAIM_PREFIX + secrets.token_hex(6)
+    try:
+        os.rename(name, private, src_dir_fd=hfd, dst_dir_fd=hfd)
+    except FileNotFoundError:
+        return None
+    return private
+
+
+def keep(hfd, private):
+    """Give a claimed file a lasting name, never replacing anything."""
+    stamp = int(time.time())
+    for i in range(1000):
+        target = "settings.json.displaced-%d%s" % (stamp, "" if i == 0 else "-%d" % i)
+        try:
+            os.link(private, target, src_dir_fd=hfd, dst_dir_fd=hfd, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError:
+            break
+        unlink_quiet(private, hfd)
+        return target
+    return private
+
+
 def unlink_quiet(name, hfd):
     try:
         os.unlink(name, dir_fd=hfd)
@@ -244,24 +282,93 @@ def unlink_quiet(name, hfd):
         pass
 
 
+def is_expected(hfd, private, expect, sha):
+    """Is the claimed file exactly the one we expect (inode, and content if known)?"""
+    try:
+        fd = os.open(private, O_READ, dir_fd=hfd)
+    except OSError:
+        return False
+    try:
+        st, data = read_regular(fd)
+        return same_file(st, expect) and (sha is None or hashlib.sha256(data).hexdigest() == sha)
+    except (OSError, Refuse):
+        return False
+    finally:
+        os.close(fd)
+
+
+def discard(hfd, name, expect, sha=None):
+    """Delete the file at `name` only if it is exactly `expect` (inode and, when
+    given, sha256). Anything else is kept under settings.json.displaced-<time>.
+    Returns the kept name, or None when the file was deleted or already gone."""
+    private = claim(hfd, name)
+    if private is None:
+        return None
+    if is_expected(hfd, private, expect, sha):
+        unlink_quiet(private, hfd)
+        return None
+    return keep(hfd, private)
+
+
 def clean_stale(hfd):
-    """Staged files of crashed saves; safe to drop since we hold the lock."""
+    """Staged files of crashed saves; safe to drop since we hold the lock.
+    Only a plain file of ours is touched, and only the file that was looked at."""
     for entry in os.listdir(hfd):
-        if entry.startswith(STAGE_PREFIX):
-            try:
-                st = os.stat(entry, dir_fd=hfd, follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
-                    os.unlink(entry, dir_fd=hfd)
-            except OSError:
-                pass
+        if not entry.startswith(STAGE_PREFIX):
+            continue
+        try:
+            fd = os.open(entry, O_READ, dir_fd=hfd)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+            discard(hfd, entry, st)
 
 
-def same_file(a, b):
-    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha):
+    """Undo our swap after finding that settings.json changed meanwhile.
+
+    Swaps back, then looks at what the swap returned to the staged name: it
+    is deleted only if it is exactly our staged file. If another writer saved
+    between our check and the swap, its file is kept (and put back in place
+    when the file we displaced is still what is live), never deleted.
+    Returns the name of a kept file, or None."""
+    try:
+        renameat2(hfd, stage, name, RENAME_EXCHANGE)
+    except (OSError, Refuse):
+        # Nothing was swapped back: the displaced file still sits at `stage`.
+        # Put it back if the name is free, else keep it.
+        try:
+            renameat2(hfd, stage, name, RENAME_NOREPLACE)
+            return None
+        except (OSError, Refuse):
+            return keep(hfd, claim(hfd, stage) or stage)
+    private = claim(hfd, stage)
+    if private is None:
+        return None
+    if is_expected(hfd, private, staged_stat, staged_sha):
+        unlink_quiet(private, hfd)
+        return None
+    # Someone else's file came back: its edit must survive.
+    # If the file we displaced is still the live one, swap theirs back in.
+    try:
+        live = os.stat(name, dir_fd=hfd, follow_symlinks=False)
+        if displaced_stat is not None and same_file(live, displaced_stat):
+            renameat2(hfd, private, name, RENAME_EXCHANGE)
+            # `private` now holds the older displaced file: keep it, since
+            # that content was never saved elsewhere
+            return keep(hfd, private)
+    except (OSError, Refuse):
+        pass
+    return keep(hfd, private)
 
 
-def commit_exchange(hfd, name, stage, staged_fd, read_stat, rev):
+def commit_exchange(hfd, name, stage, staged_fd, staged_sha, read_stat, rev):
     """Swap the staged file in, then prove what was displaced was what we read."""
+    staged_stat = os.fstat(staged_fd)
     try:
         renameat2(hfd, stage, name, RENAME_EXCHANGE)
     except FileNotFoundError:
@@ -269,39 +376,41 @@ def commit_exchange(hfd, name, stage, staged_fd, read_stat, rev):
     except OSError as e:
         raise Refuse(5, "Could not save settings.json (%s)" % os.strerror(e.errno))
     # settings.json is now the new content; `stage` holds what was displaced
+    displaced_stat = None
     displaced_ok = False
     try:
         dfd = os.open(stage, O_READ, dir_fd=hfd)
         try:
-            dst, ddata = read_regular(dfd)
-            displaced_ok = same_file(dst, read_stat) and hashlib.sha256(ddata).hexdigest() == rev
+            displaced_stat, ddata = read_regular(dfd)
+            displaced_ok = same_file(displaced_stat, read_stat) and hashlib.sha256(ddata).hexdigest() == rev
+            displaced_sha = hashlib.sha256(ddata).hexdigest()
         finally:
             os.close(dfd)
     except (OSError, Refuse):
         displaced_ok = False
+        displaced_sha = None
     if displaced_ok:
-        unlink_quiet(stage, hfd)
+        # Deleted only if it is still the file we verified; else kept
+        kept = discard(hfd, stage, read_stat, rev)
+        if kept:
+            raise Settled(9, "settings.json changed meanwhile, try again (a file kept as %s)" % kept)
         return
     # Someone else changed settings.json between our read and the swap
     try:
         live = os.stat(name, dir_fd=hfd, follow_symlinks=False)
-        ours = same_file(live, os.fstat(staged_fd))
+        ours = same_file(live, staged_stat)
     except OSError:
         ours = False
     if ours:
-        renameat2(hfd, stage, name, RENAME_EXCHANGE)
-        unlink_quiet(stage, hfd)
-        raise Refuse(9, "settings.json changed meanwhile, try again")
+        kept = undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha)
+        if kept:
+            raise Settled(9, "settings.json changed meanwhile, try again (the other version is kept as %s)" % kept)
+        raise Settled(9, "settings.json changed meanwhile, try again")
     # A third writer replaced our file in the meantime: leave theirs alone and
     # keep the file we displaced rather than deleting it
-    keep = "settings.json.displaced-%d" % int(time.time())
-    try:
-        renameat2(hfd, stage, keep, RENAME_NOREPLACE)
-    except (OSError, Refuse):
-        keep = stage
-    err = Refuse(9, "settings.json changed meanwhile, try again (the previous file is kept as %s)" % keep)
-    err.keep = True
-    raise err
+    private = claim(hfd, stage)
+    kept = keep(hfd, private) if private else stage
+    raise Settled(9, "settings.json changed meanwhile, try again (the previous file is kept as %s)" % kept)
 
 
 def save(settings_path, seed, patch):
@@ -309,6 +418,8 @@ def save(settings_path, seed, patch):
     hfd = open_settings_dir(settings_path)
     lfd = take_lock(hfd)
     stage = None
+    staged_stat = None
+    staged_sha = None
     committed = False
     try:
         clean_stale(hfd)
@@ -346,11 +457,14 @@ def save(settings_path, seed, patch):
         sfd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                       0o600, dir_fd=hfd)
         try:
+            staged_stat = os.fstat(sfd)
             if cur_fd is not None:
                 copy_metadata(cur_fd, sfd)
                 os.close(cur_fd)
                 cur_fd = None
-            write_all(sfd, (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            payload = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            write_all(sfd, payload)
+            staged_sha = hashlib.sha256(payload).hexdigest()
             if rev is None:
                 try:
                     renameat2(hfd, stage, name, RENAME_NOREPLACE)
@@ -361,10 +475,10 @@ def save(settings_path, seed, patch):
                 committed = True
             else:
                 try:
-                    commit_exchange(hfd, name, stage, sfd, read_stat, rev)
-                except Refuse as r:
-                    if getattr(r, "keep", False):
-                        stage = None
+                    commit_exchange(hfd, name, stage, sfd, staged_sha, read_stat, rev)
+                except Settled:
+                    # The staged name no longer holds anything we may delete blindly
+                    stage = None
                     raise
                 committed = True
             # The new file must still be the one in place
@@ -383,8 +497,9 @@ def save(settings_path, seed, patch):
         if not all(k in written and written[k] == v for k, v in patch.items()):
             raise Refuse(6, "Could not confirm the change in settings.json")
     finally:
-        if stage is not None and not committed:
-            unlink_quiet(stage, hfd)
+        if stage is not None and staged_stat is not None and not committed:
+            # Whatever is at the staged name is removed only if it is our file
+            discard(hfd, stage, staged_stat, staged_sha)
         os.close(lfd)
         os.close(hfd)
 
