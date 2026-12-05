@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Hoverview's only writer: merges a patch into settings.json.
+
+Usage: python3 -I save-settings.py SETTINGS_PATH SEED_JSON PATCH_JSON
+
+SETTINGS_PATH is <config dir>/hoverview/settings.json. The config dir, the
+hoverview folder and settings.json must not be symlinks: the folders are
+opened without following links and every later step goes through those open
+folder handles, so a path swapped for a link afterwards changes nothing.
+
+Under one lock shared by every Hoverview instance, the script reads
+settings.json, merges the patch into it and stages the result on a file that
+keeps the original's owner, mode, xattrs and ACL. The commit is one atomic
+step, not a check followed by a rename:
+
+* existing file: renameat2(RENAME_EXCHANGE) swaps the staged file and
+  settings.json. The displaced file, now at the staged name, is then hashed.
+  If it is the file that was read (same inode, same sha256) the save is
+  committed and the displaced file deleted. Otherwise the swap is undone and
+  the save refused, so a file written by someone else is never lost.
+* absent file: renameat2(RENAME_NOREPLACE) creates it, failing if anything
+  appeared meanwhile.
+
+Without renameat2 (or a filesystem that supports the exchange) nothing is
+written. Residual window: a writer that already had the old file open and
+writes into it in place after the swap is not seen (its write goes to the
+displaced file).
+
+Exit codes: 0 saved or nothing to do; 4 settings.json is unreadable or not a
+JSON object; 5 could not write; 6 saved file failed the read-back; 7 the lock
+was held too long; 8 unusable lock file; 9 settings.json changed meanwhile;
+10 owner, mode, xattrs or ACL could not be kept; 11 a link in the path;
+13 no atomic exchange available; 14 the settings folder is not yours.
+"""
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import stat
+import sys
+import time
+
+RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
+STAGE_PREFIX = ".hv-stage-"
+LOCK_WAIT_SECONDS = 10
+
+O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+O_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+class Refuse(Exception):
+    def __init__(self, code, message):
+        Exception.__init__(self, message)
+        self.code = code
+        self.message = message
+
+
+def open_dir(path, dir_fd=None):
+    """Open a folder without following a link in its last component."""
+    try:
+        return os.open(path, O_DIR, dir_fd=dir_fd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise Refuse(11, "%s is a link; Hoverview won't write through it" % path)
+        raise
+
+
+def open_settings_dir(settings_path):
+    """Return a handle on the hoverview folder, creating it (0700) if absent."""
+    folder = os.path.dirname(settings_path)
+    base = os.path.dirname(folder)
+    leaf = os.path.basename(folder)
+    try:
+        bfd = open_dir(base)
+    except FileNotFoundError:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        bfd = open_dir(base)
+    try:
+        try:
+            hfd = open_dir(leaf, bfd)
+        except FileNotFoundError:
+            try:
+                os.mkdir(leaf, 0o700, dir_fd=bfd)
+            except FileExistsError:
+                pass
+            hfd = open_dir(leaf, bfd)
+    finally:
+        os.close(bfd)
+    if os.fstat(hfd).st_uid != os.geteuid():
+        os.close(hfd)
+        raise Refuse(14, "%s is not owned by you" % folder)
+    return hfd
+
+
+def runtime_dir():
+    """$XDG_RUNTIME_DIR as a handle, only if it is a private folder of ours."""
+    path = os.environ.get("XDG_RUNTIME_DIR")
+    if not path or not os.path.isabs(path):
+        return None
+    try:
+        fd = os.open(path, O_DIR)
+    except OSError:
+        return None
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        os.close(fd)
+        return None
+    return fd
+
+
+def take_lock(hfd):
+    """Exclusive lock shared by every Hoverview instance of this user.
+
+    It lives in $XDG_RUNTIME_DIR when that is a private folder of ours, else
+    inside the settings folder. Never in a shared folder like /tmp. The file
+    is opened without following a link or blocking on a FIFO, and must be a
+    regular file owned by us."""
+    rfd = runtime_dir()
+    where, name = (rfd, "hoverview-settings.lock") if rfd is not None else (hfd, ".settings.lock")
+    try:
+        try:
+            lfd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                          0o600, dir_fd=where)
+        except OSError as e:
+            raise Refuse(8, "Cannot open the lock file (%s)" % os.strerror(e.errno))
+    finally:
+        if rfd is not None:
+            os.close(rfd)
+    try:
+        st = os.fstat(lfd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise Refuse(8, "The lock file is not a regular file of yours")
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lfd
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EINTR):
+                    raise Refuse(8, "Cannot lock the lock file (%s)" % os.strerror(e.errno))
+            if time.monotonic() >= deadline:
+                raise Refuse(7, "Another save is in progress")
+            time.sleep(0.05)
+    except BaseException:
+        os.close(lfd)
+        raise
+
+
+_renameat2 = None
+
+
+def renameat2(dir_fd, old, new, flags):
+    global _renameat2
+    if _renameat2 is None:
+        try:
+            fn = ctypes.CDLL(None, use_errno=True).renameat2
+        except (AttributeError, OSError):
+            raise Refuse(13, "Cannot save safely: this system has no atomic rename-exchange")
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        _renameat2 = fn
+    if _renameat2(dir_fd, os.fsencode(old), dir_fd, os.fsencode(new), flags) != 0:
+        err = ctypes.get_errno()
+        if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise Refuse(13, "Cannot save safely: the settings folder's filesystem has no atomic rename-exchange")
+        raise OSError(err, os.strerror(err))
+
+
+def read_regular(fd):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise Refuse(4, "settings.json is not a regular file")
+    chunks = []
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return st, b"".join(chunks)
+
+
+def parse_object(data):
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        obj = None
+    if not isinstance(obj, dict):
+        raise Refuse(4, "settings.json is not a JSON object")
+    return obj
+
+
+def kept_xattrs(fd):
+    out = {}
+    for n in os.listxattr(fd):
+        if n.startswith("user.") or n.startswith("system.posix_acl"):
+            out[n] = os.getxattr(fd, n)
+    return out
+
+
+def copy_metadata(src, dst):
+    """Give dst the owner, mode, xattrs and ACL of src, or refuse."""
+    st = os.fstat(src)
+    try:
+        have = set(os.listxattr(dst))
+        want = set(os.listxattr(src))
+        # Whatever the folder's default ACL gave the new file goes first
+        for n in have - want:
+            try:
+                os.removexattr(dst, n)
+            except OSError:
+                if n.startswith("user.") or n.startswith("system.posix_acl"):
+                    raise
+        for n in want:
+            try:
+                os.setxattr(dst, n, os.getxattr(src, n))
+            except OSError:
+                if n.startswith("user.") or n.startswith("system.posix_acl"):
+                    raise
+        os.fchown(dst, st.st_uid, st.st_gid)
+        os.fchmod(dst, stat.S_IMODE(st.st_mode))
+        ds = os.fstat(dst)
+        same = (ds.st_uid, ds.st_gid, ds.st_mode) == (st.st_uid, st.st_gid, st.st_mode)
+        if not same or kept_xattrs(dst) != kept_xattrs(src):
+            raise OSError(errno.EPERM, "metadata differs")
+    except OSError:
+        raise Refuse(10, "Could not keep settings.json's owner, mode or ACL, nothing changed")
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+    os.fsync(fd)
+
+
+def unlink_quiet(name, hfd):
+    try:
+        os.unlink(name, dir_fd=hfd)
+    except OSError:
+        pass
+
+
+def clean_stale(hfd):
+    """Staged files of crashed saves; safe to drop since we hold the lock."""
+    for entry in os.listdir(hfd):
+        if entry.startswith(STAGE_PREFIX):
+            try:
+                st = os.stat(entry, dir_fd=hfd, follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+                    os.unlink(entry, dir_fd=hfd)
+            except OSError:
+                pass
+
+
+def same_file(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def commit_exchange(hfd, name, stage, staged_fd, read_stat, rev):
+    """Swap the staged file in, then prove what was displaced was what we read."""
+    try:
+        renameat2(hfd, stage, name, RENAME_EXCHANGE)
+    except FileNotFoundError:
+        raise Refuse(9, "settings.json changed meanwhile, try again")
+    except OSError as e:
+        raise Refuse(5, "Could not save settings.json (%s)" % os.strerror(e.errno))
+    # settings.json is now the new content; `stage` holds what was displaced
+    displaced_ok = False
+    try:
+        dfd = os.open(stage, O_READ, dir_fd=hfd)
+        try:
+            dst, ddata = read_regular(dfd)
+            displaced_ok = same_file(dst, read_stat) and hashlib.sha256(ddata).hexdigest() == rev
+        finally:
+            os.close(dfd)
+    except (OSError, Refuse):
+        displaced_ok = False
+    if displaced_ok:
+        unlink_quiet(stage, hfd)
+        return
+    # Someone else changed settings.json between our read and the swap
+    try:
+        live = os.stat(name, dir_fd=hfd, follow_symlinks=False)
+        ours = same_file(live, os.fstat(staged_fd))
+    except OSError:
+        ours = False
+    if ours:
+        renameat2(hfd, stage, name, RENAME_EXCHANGE)
+        unlink_quiet(stage, hfd)
+        raise Refuse(9, "settings.json changed meanwhile, try again")
+    # A third writer replaced our file in the meantime: leave theirs alone and
+    # keep the file we displaced rather than deleting it
+    keep = "settings.json.displaced-%d" % int(time.time())
+    try:
+        renameat2(hfd, stage, keep, RENAME_NOREPLACE)
+    except (OSError, Refuse):
+        keep = stage
+    err = Refuse(9, "settings.json changed meanwhile, try again (the previous file is kept as %s)" % keep)
+    err.keep = True
+    raise err
+
+
+def save(settings_path, seed, patch):
+    name = os.path.basename(settings_path)
+    hfd = open_settings_dir(settings_path)
+    lfd = take_lock(hfd)
+    stage = None
+    committed = False
+    try:
+        clean_stale(hfd)
+        try:
+            lst = os.stat(name, dir_fd=hfd, follow_symlinks=False)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None and stat.S_ISLNK(lst.st_mode):
+            raise Refuse(11, "settings.json is a link; Hoverview won't write through it")
+
+        cur_fd = None
+        if lst is None:
+            if not patch and not seed:
+                return
+            rev = None
+            merged = dict(seed)
+            merged.update(patch)
+        else:
+            try:
+                cur_fd = os.open(name, O_READ, dir_fd=hfd)
+            except OSError as e:
+                if e.errno == errno.ELOOP:
+                    raise Refuse(11, "settings.json is a link; Hoverview won't write through it")
+                raise Refuse(4, "settings.json cannot be read (%s)" % os.strerror(e.errno))
+            read_stat, data = read_regular(cur_fd)
+            rev = hashlib.sha256(data).hexdigest()
+            current = parse_object(data)
+            if all(k in current and current[k] == v for k, v in patch.items()):
+                os.close(cur_fd)
+                return
+            merged = dict(current)
+            merged.update(patch)
+
+        stage = STAGE_PREFIX + secrets.token_hex(6)
+        sfd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      0o600, dir_fd=hfd)
+        try:
+            if cur_fd is not None:
+                copy_metadata(cur_fd, sfd)
+                os.close(cur_fd)
+                cur_fd = None
+            write_all(sfd, (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            if rev is None:
+                try:
+                    renameat2(hfd, stage, name, RENAME_NOREPLACE)
+                except FileExistsError:
+                    raise Refuse(9, "settings.json changed meanwhile, try again")
+                except OSError as e:
+                    raise Refuse(5, "Could not save settings.json (%s)" % os.strerror(e.errno))
+                committed = True
+            else:
+                try:
+                    commit_exchange(hfd, name, stage, sfd, read_stat, rev)
+                except Refuse as r:
+                    if getattr(r, "keep", False):
+                        stage = None
+                    raise
+                committed = True
+            # The new file must still be the one in place
+            if not same_file(os.stat(name, dir_fd=hfd, follow_symlinks=False), os.fstat(sfd)):
+                raise Refuse(9, "settings.json was replaced right after the save, check it")
+        finally:
+            os.close(sfd)
+        os.fsync(hfd)
+
+        rfd = os.open(name, O_READ, dir_fd=hfd)
+        try:
+            _, back = read_regular(rfd)
+        finally:
+            os.close(rfd)
+        written = parse_object(back)
+        if not all(k in written and written[k] == v for k, v in patch.items()):
+            raise Refuse(6, "Could not confirm the change in settings.json")
+    finally:
+        if stage is not None and not committed:
+            unlink_quiet(stage, hfd)
+        os.close(lfd)
+        os.close(hfd)
+
+
+def main(argv):
+    if len(argv) != 4:
+        sys.stderr.write("usage: save-settings.py SETTINGS_PATH SEED_JSON PATCH_JSON\n")
+        return 5
+    try:
+        seed = json.loads(argv[2])
+        patch = json.loads(argv[3])
+        if not isinstance(seed, dict) or not isinstance(patch, dict):
+            raise ValueError("not objects")
+    except ValueError:
+        sys.stderr.write("Bad settings patch\n")
+        return 5
+    try:
+        save(argv[1], seed, patch)
+    except Refuse as e:
+        sys.stderr.write(e.message + "\n")
+        return e.code
+    except OSError as e:
+        sys.stderr.write("Could not save settings.json (%s)\n" % os.strerror(e.errno or 0))
+        return 5
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

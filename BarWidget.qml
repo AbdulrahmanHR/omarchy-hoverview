@@ -81,8 +81,7 @@ BarWidget {
   function prepareSettings() {
     if (root.settingsPrepared || prepareProc.running) return
     root.settingsPrepared = true
-    prepareProc.command = ["bash", "-c", settingsPanel.settingsScript, "hoverview-settings", settingsPanel.lockPath,
-      settingsPanel.settingsPath, JSON.stringify(settingsPanel.seedFrom(root.settings)), "{}"]
+    prepareProc.command = settingsPanel.saveCommand(settingsPanel.seedFrom(root.settings), {})
     prepareProc.running = true
   }
 

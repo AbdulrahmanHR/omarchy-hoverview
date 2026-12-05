@@ -147,11 +147,28 @@ needed. It looks like this:
 }
 ```
 
-Each save from the settings panel merges the changed keys into what is on
-disk at that moment and replaces the file in one step (written to a
-temporary file, flushed, then renamed). Two Hoverview bars never save at
-the same time, and a save is dropped with a message ("settings.json changed
-meanwhile, try again") if the file changed while it was being prepared.
+Each save from the settings panel is made by `save-settings.py` (run with
+`python3`). It merges the changed keys into what is on disk at that moment and
+replaces the file in one atomic step: the new file is staged next to it with
+the same owner, mode, xattrs and ACL, flushed, then swapped in with
+`renameat2(RENAME_EXCHANGE)`. The file it displaced is checked to be exactly
+the one that was read (same inode, same hash). If it is not, because an
+editor saved meanwhile, the swap is undone, your change is kept and the
+panel says "settings.json changed meanwhile, try again". A file that does
+not exist yet is created with `RENAME_NOREPLACE`. If the system or the
+filesystem cannot do that exchange, nothing is written and the panel says so.
+Left uncovered: an editor that kept the old file open and writes into it in
+place after the swap. Two Hoverview bars never save at the same time (a lock
+in `$XDG_RUNTIME_DIR`, or inside `~/.config/hoverview/` if that is not set;
+never in `/tmp`; it must be a regular file you own).
+
+**Links are not followed for writing.** If `settings.json`, its
+`hoverview` folder or the config folder is a symlink (for example a
+dotfiles manager linking the file), the panel refuses to save with
+"settings.json is a link; Hoverview won't write through it". Hoverview still
+reads through a link, so you can keep a linked file and edit it by hand;
+use a real file to save from the panel.
+
 The panel never writes `shell.json`.
 
 ### shell.json and the CLI (older setup)
@@ -205,7 +222,8 @@ outside the range are clamped, and invalid values fall back to the default.
 - Hyprland 0.56 or newer (uses the Lua dispatcher syntax and the `visible`
   field of `hyprctl clients` to find the shown tab of a group)
 
-There are no other dependencies. The widget reads window data with
+Saving settings needs `python3` (3.8 or newer, with glibc 2.28+ for
+`renameat2`). There are no other dependencies. The widget reads window data with
 `hyprctl -j clients` when you hover, and reads theme colors from
 `~/.local/state/omarchy/current/theme/colors.toml`. It also reads
 `~/.local/state/omarchy/monitor-workspaces` (monitor to block) and runs

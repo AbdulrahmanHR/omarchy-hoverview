@@ -17,77 +17,24 @@ Panel {
   property Item anchorItem: null
 
   readonly property string pluginId: "io.github.abdulrahmanhr.hoverview"
-  // Shared by every Hoverview instance (one per monitor) so their writes never overlap
-  readonly property string lockPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hoverview-settings.lock"
   // Hoverview keeps its settings in a file only it writes. Omarchy saves
   // shell.json from its in-memory copy with no way to tie a change to the
   // revision on disk, so any edit Hoverview made there could overwrite a save
   // made elsewhere meanwhile. Here, it reads and changes its own file.
   // A key in this file wins over the same key in the shell.json entry, which
   // only fills in keys the file does not have.
-  readonly property string settingsPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config"))
-    + "/hoverview/settings.json"
-  // Read, merge, write and read-back of settings.json in one run under the
-  // lock: the patch is merged into what is on disk at that moment, staged on
-  // a copy that keeps the file's owner, mode, xattrs and ACL, flushed to disk,
-  // and renamed over the file only if its contents are still the revision
-  // that was read (compare and swap) and the path still resolves to the same
-  // file in the same folder. With no file yet, it is created from the seed
-  // (the shell.json entry's settings) plus the patch; an empty patch only
-  // seeds a missing file and an empty seed then creates nothing.
-  // Arguments: lock, settings path, seed object, patch object (JSON).
-  // Exit codes: 4 settings.json is unreadable or not a JSON object, 5 could
-  // not write, 6 the saved file failed the check, 7 another Hoverview write
-  // held the lock too long, 8 unusable lock file, 9 settings.json changed
-  // while the edit was prepared, 10 owner, mode or ACL could not be kept,
-  // 11 the path now points elsewhere (nothing was written for 9 to 11).
-  readonly property string settingsScript: [
-    'lock=$1; link=$2; seed=$3; patch=$4',
-    '[ ! -L "$lock" ] || exit 8',
-    'exec {fd}>>"$lock" || exit 8',
-    'flock -w 10 "$fd" || exit 7',
-    'mkdir -p -- "$(dirname -- "$link")" || exit 5',
-    // A symlinked settings.json is followed, so the rename replaces its target
-    'f=$(readlink -f -- "$link") || exit 4',
-    'dirid=$(stat -c "%d:%i" -- "$(dirname -- "$f")") || exit 4',
-    'if [ -e "$f" ]; then',
-    '  [ "$patch" != "{}" ] || exit 0',
-    '  rev=$(sha256sum -- "$f") || exit 4',
-    '  jq -e \'type == "object"\' "$f" >/dev/null 2>&1 || exit 4',
-    'else',
-    '  [ "$patch" != "{}" ] || [ "$seed" != "{}" ] || exit 0',
-    '  rev=absent',
-    'fi',
-    'tmp=$(mktemp "$f.XXXXXX") || exit 5',
-    'trap \'rm -f "$tmp"\' EXIT',
-    'if [ "$rev" = absent ]; then',
-    '  jq -n --argjson s "$seed" --argjson p "$patch" \'$s + $p\' >"$tmp" || exit 5',
-    'else',
-    // Drop whatever the folder's default ACL gave the staged file, copy the
-    // original's metadata, then let jq rewrite the content in place
-    '  command -v setfacl >/dev/null 2>&1 && { setfacl -b -- "$tmp" || exit 10; }',
-    '  cp --preserve=mode,ownership,xattr -- "$f" "$tmp" 2>/dev/null || exit 10',
-    '  jq --argjson p "$patch" \'. + $p\' "$f" >"$tmp" || exit 5',
-    '  [ "$(stat -c "%u:%g:%a" -- "$f")" = "$(stat -c "%u:%g:%a" -- "$tmp")" ] || exit 10',
-    '  perm() { ls -ld -- "$1" 2>/dev/null | cut -d" " -f1; }',
-    '  [ -n "$(perm "$f")" ] && [ "$(perm "$f")" = "$(perm "$tmp")" ] || exit 10',
-    '  if command -v getfacl >/dev/null 2>&1; then',
-    '    [ "$(getfacl -p --omit-header -- "$f" 2>/dev/null)" = "$(getfacl -p --omit-header -- "$tmp" 2>/dev/null)" ] || exit 10',
-    '  else',
-    '    case "$(perm "$f")" in *+) exit 10 ;; esac',
-    '  fi',
-    'fi',
-    'sync -- "$tmp" || exit 5',
-    'if [ "$rev" = absent ]; then',
-    '  [ ! -e "$f" ] && [ ! -L "$f" ] || exit 9',
-    'else',
-    '  [ "$(sha256sum -- "$f" 2>/dev/null)" = "$rev" ] || exit 9',
-    'fi',
-    '[ "$(readlink -f -- "$link")" = "$f" ] && [ "$(stat -c "%d:%i" -- "$(dirname -- "$f")" 2>/dev/null)" = "$dirid" ] || exit 11',
-    'mv -f -- "$tmp" "$f" || exit 5',
-    'sync -- "$(dirname -- "$f")" 2>/dev/null',
-    'jq -e --argjson p "$patch" \'. as $c | all($p | to_entries[]; $c[.key] == .value)\' "$f" >/dev/null || exit 6'
-  ].join("\n")
+  readonly property string settingsPath: (String(Quickshell.env("XDG_CONFIG_HOME") || "").charAt(0) === "/"
+    ? Quickshell.env("XDG_CONFIG_HOME") : (Quickshell.env("HOME") + "/.config")) + "/hoverview/settings.json"
+  // Every write of settings.json goes through save-settings.py (see its header
+  // for the design): one run under a lock shared by every Hoverview instance,
+  // merging a patch into what is on disk, refusing links, and committing with
+  // an atomic exchange that detects an outside change.
+  // Arguments: settings path, seed object, patch object (JSON). An empty patch
+  // only seeds a missing file from the seed (an empty seed creates nothing).
+  readonly property string saveScript: decodeURIComponent(Qt.resolvedUrl("save-settings.py").toString().replace(/^file:\/\//, ""))
+  function saveCommand(seed, patch) {
+    return ["python3", "-I", root.saveScript, root.settingsPath, JSON.stringify(seed), JSON.stringify(patch)]
+  }
   readonly property string shellConfigPath: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
   readonly property string themeDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
 
@@ -368,14 +315,17 @@ Panel {
     onTriggered: root.copied = false
   }
 
-  // Message for a failed settingsScript run
+  // Message for a failed save-settings.py run
   function saveError(code, stderrText) {
     if (code === 4) return "settings.json is not valid JSON; fix or delete " + root.settingsPath
     if (code === 6) return "Could not confirm the change in settings.json"
-    if (code === 7 || code === 8) return "Another save is in progress, try again"
+    if (code === 7) return "Another save is in progress, try again"
+    if (code === 8) return "Could not use the settings lock file, nothing saved"
     if (code === 9) return "settings.json changed meanwhile, try again"
     if (code === 10) return "Could not keep settings.json's permissions, nothing changed"
-    if (code === 11) return "settings.json now points elsewhere, try again"
+    if (code === 11) return "settings.json is a link; Hoverview won't write through it"
+    if (code === 13) return "This system cannot swap files atomically, so nothing was saved"
+    if (code === 14) return "The settings folder is not yours, nothing saved"
     var lines = String(stderrText || "").trim().split("\n")
     var last = lines[lines.length - 1].trim()
     return last !== "" ? last : "Could not save settings.json"
@@ -411,8 +361,7 @@ Panel {
     var patch = root.pending
     root.pending = ({})
     writeProc.patch = patch
-    writeProc.command = ["bash", "-c", root.settingsScript, "hoverview-settings", root.lockPath, root.settingsPath,
-      JSON.stringify(root.seedFrom(root.shellEntry)), JSON.stringify(patch)]
+    writeProc.command = root.saveCommand(root.seedFrom(root.shellEntry), patch)
     writeProc.exitCode = -1
     writeProc.running = true
   }
