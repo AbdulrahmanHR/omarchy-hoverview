@@ -329,6 +329,7 @@ Panel {
     if (code === 9) return "settings.json changed meanwhile, try again"
     if (code === 10) return "Could not keep settings.json's permissions, nothing changed"
     if (code === 11) return "settings.json is a link; Hoverview won't write through it"
+    if (code === 15) return "settings.json is larger than 1 MiB; Hoverview won't touch it"
     if (code === 13) return "This system cannot swap files atomically, so nothing was saved"
     if (code === 14) return "The settings folder is not yours, nothing saved"
     var lines = String(stderrText || "").trim().split("\n")

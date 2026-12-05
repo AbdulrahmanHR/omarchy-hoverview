@@ -154,21 +154,39 @@ the same owner, mode, xattrs and ACL, flushed, then swapped in with
 `renameat2(RENAME_EXCHANGE)`. The file it displaced is checked to be exactly
 the one that was read (same inode, same hash). If it is not, because an
 editor saved meanwhile, the swap is undone, your change is kept and the
-panel says "settings.json changed meanwhile, try again". Hoverview deletes a
-file only after checking it is exactly the one it expects (inode and hash),
-by first renaming it to a private name; anything unexpected, such as a file
-another writer saved during the undo, is kept as
-`settings.json.displaced-<time>` next to `settings.json`. If a save is
+panel says "settings.json changed meanwhile, try again". A saved-over file is not
+deleted: the file a save replaces is kept as `settings.json.previous` (one
+generation), so an editor that still has it open and writes into it does
+not lose that edit. When the next save replaces `.previous`, the older
+copy is deleted only if the kernel confirms nothing has it open or mapped (a
+write lease on the file is refused while any process holds it); otherwise it
+is kept as `settings.json.displaced-<time>` and the panel says so. Any other
+file Hoverview removes is one it just created, deleted only after checking
+it is exactly the expected one (inode and hash), by first renaming it to a
+private name; anything unexpected, such as a file another writer saved
+during the undo, is kept as `settings.json.displaced-<time>`. If a save is
 interrupted (the process is killed between the swap and its check), the
 staged file it leaves can hold the only copy of a concurrent save, so the
 next save never deletes it: it is renamed to
 `settings.json.recovered-<time>` and the panel says so. Hoverview never
 deletes any `settings.json.displaced-*` or `settings.json.recovered-*` file;
-look at them and remove them yourself. A file that does
-not exist yet is created with `RENAME_NOREPLACE`. If the system or the
-filesystem cannot do that exchange, nothing is written and the panel says so.
-Left uncovered: an editor that kept the old file open and writes into it in
-place after the swap. Two Hoverview bars never save at the same time (a lock
+look at them and remove them yourself.
+
+Every file the saver reads (settings.json, the staged file, the previous
+copies) is opened without following links, must be a regular file, and is
+read at most 1 MiB; a larger one is refused with "settings.json is larger
+than 1 MiB" and left alone. (The real file is a few hundred bytes. The shell
+itself, not the saver, reads `settings.json` to show it, and that read has no
+size limit.)
+
+A file that does not exist yet is created with `RENAME_NOREPLACE`. If the
+system or the filesystem cannot do that exchange, nothing is written and the
+panel says so. Left uncovered: an editor that kept the old file open and
+writes into it in place after the swap loses that edit from `settings.json`
+(it is not merged in); the edit stays in `settings.json.previous`. On a
+filesystem without lease support Hoverview scans `/proc` for processes of
+yours instead, and keeps the older copy whenever one cannot be read (or a
+process of another user, which it cannot see). Two Hoverview bars never save at the same time (a lock
 in `$XDG_RUNTIME_DIR`, or inside `~/.config/hoverview/` if that is not set;
 never in `/tmp`; it must be a regular file you own).
 

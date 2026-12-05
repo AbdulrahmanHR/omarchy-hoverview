@@ -16,7 +16,10 @@ step, not a check followed by a rename:
 * existing file: renameat2(RENAME_EXCHANGE) swaps the staged file and
   settings.json. The displaced file, now at the staged name, is then hashed.
   If it is the file that was read (same inode, same sha256) the save is
-  committed and the displaced file deleted. Otherwise the swap is undone and
+  committed and the displaced file becomes settings.json.previous (never
+  unlinked at once: an editor may still be writing into that inode; the
+  generation it replaces is deleted only if no process of ours has it open
+  or mapped, else kept as settings.json.displaced-<time>). Otherwise the swap is undone and
   the save refused, so a file written by someone else is never lost.
 * leftovers: a crash can leave the staged name holding the only copy of a
   concurrent save, so the next run never deletes such a file. It renames it
@@ -33,6 +36,7 @@ Exit codes: 0 saved or nothing to do; 4 settings.json is unreadable or not a
 JSON object; 5 could not write; 6 saved file failed the read-back; 7 the lock
 was held too long; 8 unusable lock file; 9 settings.json changed meanwhile;
 10 owner, mode, xattrs or ACL could not be kept; 11 a link in the path;
+15 a settings file is larger than 1 MiB;
 13 no atomic exchange available; 14 the settings folder is not yours.
 """
 import ctypes
@@ -42,6 +46,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import stat
 import sys
 import time
@@ -51,6 +56,9 @@ RENAME_EXCHANGE = 2
 STAGE_PREFIX = ".hv-stage-"
 CLAIM_PREFIX = ".hv-claim-"
 LOCK_WAIT_SECONDS = 10
+# No settings file read here may exceed this; the real one is a few hundred bytes
+MAX_BYTES = 1 << 20
+PREVIOUS = "settings.json.previous"
 
 O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 O_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -179,22 +187,29 @@ def renameat2(dir_fd, old, new, flags):
 
 
 def read_regular(fd):
+    """Read a regular file of at most MAX_BYTES, never more than MAX_BYTES + 1 bytes."""
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise Refuse(4, "settings.json is not a regular file")
+    if st.st_size > MAX_BYTES:
+        raise Refuse(15, "settings.json is larger than 1 MiB, nothing changed")
     chunks = []
-    while True:
-        chunk = os.read(fd, 1 << 20)
+    total = 0
+    while total <= MAX_BYTES:
+        chunk = os.read(fd, MAX_BYTES + 1 - total)
         if not chunk:
             break
         chunks.append(chunk)
+        total += len(chunk)
+    if total > MAX_BYTES:
+        raise Refuse(15, "settings.json is larger than 1 MiB, nothing changed")
     return st, b"".join(chunks)
 
 
 def parse_object(data):
     try:
         obj = json.loads(data.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         obj = None
     if not isinstance(obj, dict):
         raise Refuse(4, "settings.json is not a JSON object")
@@ -314,6 +329,7 @@ def discard(hfd, name, expect, sha=None):
 
 
 RECOVERED = []
+KEPT_BUSY = []
 
 
 def recover_leftovers(hfd):
@@ -338,7 +354,115 @@ def recover_leftovers(hfd):
             RECOVERED.append(keep(hfd, private, "recovered"))
 
 
-def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha):
+def in_use(st):
+    """Could a process of ours still be holding this file (dev+inode) open or mapped?
+
+    Looks at every process of the current user except this one. Anything that
+    cannot be read, other than a process that just exited, counts as in use.
+    Processes of other users, and the ones that made themselves non-dumpable
+    (their /proc entry belongs to root), cannot be seen."""
+    me, mine = os.geteuid(), os.getpid()
+    major, minor = os.major(st.st_dev), os.minor(st.st_dev)
+    needle = str(st.st_ino).encode()
+    try:
+        pids = [e for e in os.listdir("/proc") if e.isdigit() and int(e) != mine]
+    except OSError:
+        return True
+    for pid in pids:
+        base = "/proc/" + pid
+        try:
+            if os.stat(base).st_uid != me:
+                continue
+            for fd in os.listdir(base + "/fd"):
+                try:
+                    if same_file(os.stat(base + "/fd/" + fd), st):
+                        return True
+                except FileNotFoundError:
+                    continue
+            with open(base + "/maps", "rb") as f:
+                data = f.read()
+            if needle in data:
+                for line in data.split(b"\n"):
+                    parts = line.split(None, 5)
+                    if len(parts) >= 5 and parts[4] == needle:
+                        dev = parts[3].split(b":")
+                        if int(dev[0], 16) == major and int(dev[1], 16) == minor:
+                            return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (OSError, ValueError, IndexError):
+            return True
+    return False
+
+
+def lease_free(fd):
+    """Ask the kernel whether this open file is the only open or mapped
+    reference to its inode, by taking a write lease: it is refused while any
+    process, of any user, has the inode open or mapped. Returns True (free,
+    lease held until the fd is closed), False (in use) or None (unsupported)."""
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+    except OSError as e:
+        return False if e.errno in (errno.EAGAIN, errno.EBUSY) else None
+    return True
+
+
+def retire(hfd, private):
+    """Delete a claimed file only if nothing else has it open or mapped, so no
+    editor can still be writing into it; otherwise keep it. The unlink happens
+    while the lease is held. Without lease support, falls back to scanning
+    /proc, where anything unreadable counts as in use. Returns the kept name
+    or None."""
+    try:
+        fd = os.open(private, O_READ, dir_fd=hfd)
+    except OSError:
+        return keep(hfd, private)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            return keep(hfd, private)
+        free = lease_free(fd)
+        if free is True:
+            unlink_quiet(private, hfd)
+            return None
+        if free is None and not in_use(before):
+            after = os.fstat(fd)
+            if (before.st_size, before.st_mtime_ns, before.st_ino) == (after.st_size, after.st_mtime_ns, after.st_ino):
+                unlink_quiet(private, hfd)
+                return None
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return keep(hfd, private)
+
+
+def rotate_previous(hfd, stage, read_stat, rev):
+    """After a committed save, give the displaced file a lasting name instead of
+    deleting it, so an editor still writing into that inode keeps a filename.
+
+    The displaced file becomes settings.json.previous (one generation). The
+    generation it replaces is deleted only if no process of ours still has it
+    open or mapped; otherwise it is kept as settings.json.displaced-<time>.
+    Returns the name of a file kept for the user, or None."""
+    kept = None
+    old = claim(hfd, PREVIOUS)
+    if old is not None:
+        kept = retire(hfd, old)
+    private = claim(hfd, stage)
+    if private is None:
+        return kept
+    if not is_expected(hfd, private, read_stat, rev):
+        return keep(hfd, private)
+    try:
+        os.link(private, PREVIOUS, src_dir_fd=hfd, dst_dir_fd=hfd, follow_symlinks=False)
+    except OSError:
+        return keep(hfd, private)
+    unlink_quiet(private, hfd)
+    return kept
+
+
+def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha, fds):
     """Undo our swap after finding that settings.json changed meanwhile.
 
     Swaps back, then looks at what the swap returned to the staged name: it
@@ -360,8 +484,12 @@ def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, dis
     if private is None:
         return None
     if is_expected(hfd, private, staged_stat, staged_sha):
-        unlink_quiet(private, hfd)
-        return None
+        # Our staged file was live for a moment; keep it if anyone has it open.
+        # Our own handle on it must be closed first or it would count as one.
+        if fds[0] is not None:
+            os.close(fds[0])
+            fds[0] = None
+        return retire(hfd, private)
     # Someone else's file came back: its edit must survive.
     # If the file we displaced is still the live one, swap theirs back in.
     try:
@@ -376,9 +504,9 @@ def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, dis
     return keep(hfd, private)
 
 
-def commit_exchange(hfd, name, stage, staged_fd, staged_sha, read_stat, rev):
+def commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev):
     """Swap the staged file in, then prove what was displaced was what we read."""
-    staged_stat = os.fstat(staged_fd)
+    staged_stat = os.fstat(fds[0])
     try:
         renameat2(hfd, stage, name, RENAME_EXCHANGE)
     except FileNotFoundError:
@@ -400,10 +528,13 @@ def commit_exchange(hfd, name, stage, staged_fd, staged_sha, read_stat, rev):
         displaced_ok = False
         displaced_sha = None
     if displaced_ok:
-        # Deleted only if it is still the file we verified; else kept
-        kept = discard(hfd, stage, read_stat, rev)
+        # Never unlinked here: an editor may still be writing into this inode
+        try:
+            kept = rotate_previous(hfd, stage, read_stat, rev)
+        except OSError:
+            kept = None
         if kept:
-            raise Settled(9, "settings.json changed meanwhile, try again (a file kept as %s)" % kept)
+            KEPT_BUSY.append(kept)
         return
     # Someone else changed settings.json between our read and the swap
     try:
@@ -412,7 +543,7 @@ def commit_exchange(hfd, name, stage, staged_fd, staged_sha, read_stat, rev):
     except OSError:
         ours = False
     if ours:
-        kept = undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha)
+        kept = undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, displaced_sha, fds)
         if kept:
             raise Settled(9, "settings.json changed meanwhile, try again (the other version is kept as %s)" % kept)
         raise Settled(9, "settings.json changed meanwhile, try again")
@@ -424,6 +555,9 @@ def commit_exchange(hfd, name, stage, staged_fd, staged_sha, read_stat, rev):
 
 
 def save(settings_path, seed, patch):
+    # A lease taken to check a file is in use is broken, with this signal, by
+    # anyone opening it meanwhile; we only hold it for an instant
+    signal.signal(signal.SIGIO, signal.SIG_IGN)
     name = os.path.basename(settings_path)
     hfd = open_settings_dir(settings_path)
     lfd = take_lock(hfd)
@@ -466,6 +600,7 @@ def save(settings_path, seed, patch):
         stage = STAGE_PREFIX + secrets.token_hex(6)
         sfd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                       0o600, dir_fd=hfd)
+        fds = [sfd]
         try:
             staged_stat = os.fstat(sfd)
             if cur_fd is not None:
@@ -473,6 +608,8 @@ def save(settings_path, seed, patch):
                 os.close(cur_fd)
                 cur_fd = None
             payload = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            if len(payload) > MAX_BYTES:
+                raise Refuse(15, "The settings would be larger than 1 MiB, nothing changed")
             write_all(sfd, payload)
             staged_sha = hashlib.sha256(payload).hexdigest()
             if rev is None:
@@ -485,17 +622,18 @@ def save(settings_path, seed, patch):
                 committed = True
             else:
                 try:
-                    commit_exchange(hfd, name, stage, sfd, staged_sha, read_stat, rev)
+                    commit_exchange(hfd, name, stage, fds, staged_sha, read_stat, rev)
                 except Settled:
                     # The staged name no longer holds anything we may delete blindly
                     stage = None
                     raise
                 committed = True
             # The new file must still be the one in place
-            if not same_file(os.stat(name, dir_fd=hfd, follow_symlinks=False), os.fstat(sfd)):
+            if not same_file(os.stat(name, dir_fd=hfd, follow_symlinks=False), os.fstat(fds[0])):
                 raise Refuse(9, "settings.json was replaced right after the save, check it")
         finally:
-            os.close(sfd)
+            if fds[0] is not None:
+                os.close(fds[0])
         os.fsync(hfd)
 
         rfd = os.open(name, O_READ, dir_fd=hfd)
@@ -519,11 +657,13 @@ def main(argv):
         sys.stderr.write("usage: save-settings.py SETTINGS_PATH SEED_JSON PATCH_JSON\n")
         return 5
     try:
+        if len(argv[2]) + len(argv[3]) > MAX_BYTES:
+            raise ValueError("too large")
         seed = json.loads(argv[2])
         patch = json.loads(argv[3])
         if not isinstance(seed, dict) or not isinstance(patch, dict):
             raise ValueError("not objects")
-    except ValueError:
+    except (ValueError, RecursionError):
         sys.stderr.write("Bad settings patch\n")
         return 5
     code = 0
@@ -538,6 +678,9 @@ def main(argv):
     if RECOVERED:
         sys.stderr.write("Kept a file left by an interrupted save as %s in %s\n"
                          % (", ".join(RECOVERED), os.path.dirname(argv[1])))
+    if KEPT_BUSY:
+        sys.stderr.write("Kept %s in %s because a process may still be writing to it\n"
+                         % (", ".join(KEPT_BUSY), os.path.dirname(argv[1])))
     return code
 
 
