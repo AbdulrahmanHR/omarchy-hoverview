@@ -18,8 +18,9 @@ step, not a check followed by a rename:
   If it is the file that was read (same inode, same sha256) the save is
   committed and the displaced file becomes settings.json.previous (never
   unlinked at once: an editor may still be writing into that inode; the
-  generation it replaces is deleted only if no process of ours has it open
-  or mapped, else kept as settings.json.displaced-<time>). Otherwise the swap is undone and
+  generation it replaces is deleted only if the kernel shows nothing has it
+  open or mapped and it still matches the recorded inode, size, mtime and
+  sha256, else kept as settings.json.displaced-<time>). Otherwise the swap is undone and
   the save refused, so a file written by someone else is never lost.
 * leftovers: a crash can leave the staged name holding the only copy of a
   concurrent save, so the next run never deletes such a file. It renames it
@@ -59,6 +60,8 @@ LOCK_WAIT_SECONDS = 10
 # No settings file read here may exceed this; the real one is a few hundred bytes
 MAX_BYTES = 1 << 20
 PREVIOUS = "settings.json.previous"
+META = ".settings.previous.meta"
+META_TMP_PREFIX = ".hv-metatmp-"
 
 O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 O_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -341,6 +344,15 @@ def recover_leftovers(hfd):
     settings.json.recovered-<time> and reported; the user decides. Only plain
     files of ours are touched; links, folders and FIFOs are left where they are."""
     for entry in sorted(os.listdir(hfd)):
+        if entry.startswith(META_TMP_PREFIX):
+            # Our own bookkeeping, no user data: a small plain file of ours may go
+            try:
+                st = os.stat(entry, dir_fd=hfd, follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_size < 4096:
+                    os.unlink(entry, dir_fd=hfd)
+            except OSError:
+                pass
+            continue
         if not entry.startswith((STAGE_PREFIX, CLAIM_PREFIX)):
             continue
         try:
@@ -354,52 +366,13 @@ def recover_leftovers(hfd):
             RECOVERED.append(keep(hfd, private, "recovered"))
 
 
-def in_use(st):
-    """Could a process of ours still be holding this file (dev+inode) open or mapped?
-
-    Looks at every process of the current user except this one. Anything that
-    cannot be read, other than a process that just exited, counts as in use.
-    Processes of other users, and the ones that made themselves non-dumpable
-    (their /proc entry belongs to root), cannot be seen."""
-    me, mine = os.geteuid(), os.getpid()
-    major, minor = os.major(st.st_dev), os.minor(st.st_dev)
-    needle = str(st.st_ino).encode()
-    try:
-        pids = [e for e in os.listdir("/proc") if e.isdigit() and int(e) != mine]
-    except OSError:
-        return True
-    for pid in pids:
-        base = "/proc/" + pid
-        try:
-            if os.stat(base).st_uid != me:
-                continue
-            for fd in os.listdir(base + "/fd"):
-                try:
-                    if same_file(os.stat(base + "/fd/" + fd), st):
-                        return True
-                except FileNotFoundError:
-                    continue
-            with open(base + "/maps", "rb") as f:
-                data = f.read()
-            if needle in data:
-                for line in data.split(b"\n"):
-                    parts = line.split(None, 5)
-                    if len(parts) >= 5 and parts[4] == needle:
-                        dev = parts[3].split(b":")
-                        if int(dev[0], 16) == major and int(dev[1], 16) == minor:
-                            return True
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except (OSError, ValueError, IndexError):
-            return True
-    return False
-
-
 def lease_free(fd):
     """Ask the kernel whether this open file is the only open or mapped
     reference to its inode, by taking a write lease: it is refused while any
     process, of any user, has the inode open or mapped. Returns True (free,
-    lease held until the fd is closed), False (in use) or None (unsupported)."""
+    lease held until the fd is closed), False (in use) or None (unsupported).
+    There is deliberately no fallback: without lease support nothing that may
+    have a writer is ever deleted."""
     try:
         fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
     except OSError as e:
@@ -407,58 +380,113 @@ def lease_free(fd):
     return True
 
 
-def retire(hfd, private):
-    """Delete a claimed file only if nothing else has it open or mapped, so no
-    editor can still be writing into it; otherwise keep it. The unlink happens
-    while the lease is held. Without lease support, falls back to scanning
-    /proc, where anything unreadable counts as in use. Returns the kept name
-    or None."""
+def retire(hfd, private, matches):
+    """Delete a claimed file only if (1) the kernel confirms nothing else has it
+    open or mapped and (2) `matches(fd, stat)` still proves, with the lease
+    held, that it holds exactly what we expect. Otherwise keep it as
+    settings.json.displaced-<time>. The unlink happens while the lease is held.
+    Returns the kept name or None."""
     try:
         fd = os.open(private, O_READ, dir_fd=hfd)
     except OSError:
         return keep(hfd, private)
     try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
-            return keep(hfd, private)
-        free = lease_free(fd)
-        if free is True:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and lease_free(fd) is True and matches(fd, st):
             unlink_quiet(private, hfd)
             return None
-        if free is None and not in_use(before):
-            after = os.fstat(fd)
-            if (before.st_size, before.st_mtime_ns, before.st_ino) == (after.st_size, after.st_mtime_ns, after.st_ino):
-                unlink_quiet(private, hfd)
-                return None
-    except OSError:
+    except (OSError, Refuse):
         pass
     finally:
         os.close(fd)
     return keep(hfd, private)
 
 
+def snapshot(fd):
+    """Identity of an open regular file: inode, size, mtime and sha256."""
+    st, data = read_regular(fd)
+    return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def write_meta(hfd, record):
+    """Record the identity of settings.json.previous, durably (exclusive temp
+    file, fsync, rename, fsync of the folder)."""
+    tmp = META_TMP_PREFIX + secrets.token_hex(6)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=hfd)
+    try:
+        write_all(fd, json.dumps(record).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.rename(tmp, META, src_dir_fd=hfd, dst_dir_fd=hfd)
+    os.fsync(hfd)
+
+
+def read_meta(hfd):
+    """The recorded identity of settings.json.previous, or None if the record is
+    missing, unreadable or malformed."""
+    try:
+        fd = os.open(META, O_READ, dir_fd=hfd)
+    except OSError:
+        return None
+    try:
+        st, data = read_regular(fd)
+        if st.st_size > 4096:
+            return None
+        rec = json.loads(data.decode("utf-8"))
+        ok = isinstance(rec, dict) and all(isinstance(rec.get(k), int) and not isinstance(rec.get(k), bool)
+                                           for k in ("dev", "ino", "size", "mtime_ns")) \
+            and isinstance(rec.get("sha256"), str)
+        return rec if ok else None
+    except (OSError, Refuse, ValueError, RecursionError):
+        return None
+    finally:
+        os.close(fd)
+
+
 def rotate_previous(hfd, stage, read_stat, rev):
     """After a committed save, give the displaced file a lasting name instead of
     deleting it, so an editor still writing into that inode keeps a filename.
 
-    The displaced file becomes settings.json.previous (one generation). The
-    generation it replaces is deleted only if no process of ours still has it
-    open or mapped; otherwise it is kept as settings.json.displaced-<time>.
+    The displaced file becomes settings.json.previous (one generation) and its
+    identity (inode, size, mtime, sha256) is recorded in a sidecar. The
+    generation it replaces is deleted only if nothing has it open or mapped
+    (kernel lease) and it is byte for byte what the record says; a missing,
+    malformed or mismatched record, or changed content, means it holds edits
+    made after it was replaced, and it is kept as settings.json.displaced-<time>.
     Returns the name of a file kept for the user, or None."""
     kept = None
     old = claim(hfd, PREVIOUS)
     if old is not None:
-        kept = retire(hfd, old)
+        record = read_meta(hfd)
+
+        def unchanged(fd, st):
+            if record is None or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != \
+                    (record["dev"], record["ino"], record["size"], record["mtime_ns"]):
+                return False
+            return snapshot(fd)["sha256"] == record["sha256"]
+        kept = retire(hfd, old, unchanged)
+    unlink_quiet(META, hfd)
     private = claim(hfd, stage)
     if private is None:
         return kept
-    if not is_expected(hfd, private, read_stat, rev):
+    try:
+        fd = os.open(private, O_READ, dir_fd=hfd)
+        try:
+            snap = snapshot(fd)
+        finally:
+            os.close(fd)
+    except (OSError, Refuse):
+        return keep(hfd, private)
+    if (snap["dev"], snap["ino"]) != (read_stat.st_dev, read_stat.st_ino) or snap["sha256"] != rev:
         return keep(hfd, private)
     try:
         os.link(private, PREVIOUS, src_dir_fd=hfd, dst_dir_fd=hfd, follow_symlinks=False)
     except OSError:
         return keep(hfd, private)
     unlink_quiet(private, hfd)
+    # A crash before this record exists leaves .previous without one: kept next time
+    write_meta(hfd, snap)
     return kept
 
 
@@ -489,7 +517,9 @@ def undo_exchange(hfd, name, stage, staged_stat, staged_sha, displaced_stat, dis
         if fds[0] is not None:
             os.close(fds[0])
             fds[0] = None
-        return retire(hfd, private)
+        def ours(fd, st):
+            return same_file(st, staged_stat) and snapshot(fd)["sha256"] == staged_sha
+        return retire(hfd, private, ours)
     # Someone else's file came back: its edit must survive.
     # If the file we displaced is still the live one, swap theirs back in.
     try:
@@ -679,7 +709,7 @@ def main(argv):
         sys.stderr.write("Kept a file left by an interrupted save as %s in %s\n"
                          % (", ".join(RECOVERED), os.path.dirname(argv[1])))
     if KEPT_BUSY:
-        sys.stderr.write("Kept %s in %s because a process may still be writing to it\n"
+        sys.stderr.write("Kept %s in %s because it may hold edits made after it was replaced\n"
                          % (", ".join(KEPT_BUSY), os.path.dirname(argv[1])))
     return code
 

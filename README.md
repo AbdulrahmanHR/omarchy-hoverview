@@ -157,10 +157,17 @@ editor saved meanwhile, the swap is undone, your change is kept and the
 panel says "settings.json changed meanwhile, try again". A saved-over file is not
 deleted: the file a save replaces is kept as `settings.json.previous` (one
 generation), so an editor that still has it open and writes into it does
-not lose that edit. When the next save replaces `.previous`, the older
-copy is deleted only if the kernel confirms nothing has it open or mapped (a
-write lease on the file is refused while any process holds it); otherwise it
-is kept as `settings.json.displaced-<time>` and the panel says so. Any other
+not lose that edit. Its inode, size, modification time and sha256 are
+recorded in `.settings.previous.meta` (written to a temporary file, flushed,
+renamed). When the next save replaces `.previous`, the older copy is deleted
+only if both hold: the kernel confirms nothing has it open or mapped (a
+write lease on the file is refused while any process holds it), and, with
+that lease held, the file still matches the record exactly. A missing or
+unreadable record, a changed file, or a refused lease means it may hold edits
+made after it was replaced, so it is kept as
+`settings.json.displaced-<time>` and the panel says so. On a filesystem
+without lease support (some network filesystems) nothing is ever deleted
+that way: every older copy is kept. Hoverview does not scan `/proc`. Any other
 file Hoverview removes is one it just created, deleted only after checking
 it is exactly the expected one (inode and hash), by first renaming it to a
 private name; anything unexpected, such as a file another writer saved
@@ -183,10 +190,7 @@ A file that does not exist yet is created with `RENAME_NOREPLACE`. If the
 system or the filesystem cannot do that exchange, nothing is written and the
 panel says so. Left uncovered: an editor that kept the old file open and
 writes into it in place after the swap loses that edit from `settings.json`
-(it is not merged in); the edit stays in `settings.json.previous`. On a
-filesystem without lease support Hoverview scans `/proc` for processes of
-yours instead, and keeps the older copy whenever one cannot be read (or a
-process of another user, which it cannot see). Two Hoverview bars never save at the same time (a lock
+(it is not merged in); the edit stays in `settings.json.previous`. Two Hoverview bars never save at the same time (a lock
 in `$XDG_RUNTIME_DIR`, or inside `~/.config/hoverview/` if that is not set;
 never in `/tmp`; it must be a regular file you own).
 
